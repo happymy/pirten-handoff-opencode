@@ -1,7 +1,8 @@
 // End-to-end check against the local mock server started by start-test.mjs.
-// Usage: node scripts/e2e.mjs [trigger|default]
+// Usage: node scripts/e2e.mjs [trigger|default|restart]
 //   trigger: test config options include pirtenProviderIDs:["pirten-mock"]
 //   default: test config options are the plugin defaults (only real "pirten"/api.pirten.com)
+//   restart: after trigger, stop without --clean and start again with the same test root
 import fs from "node:fs";
 import path from "node:path";
 
@@ -357,8 +358,24 @@ async function runDefaultMode() {
   assert(info.title === "case default options", "title unchanged", info.title);
 }
 
+async function runRestartMode() {
+  const sessions = await listSessions();
+  const original = sessions.filter((s) => s.title === "[已交接] case low");
+  const continuations = sessions.filter((s) => s.title.endsWith("接棒：case low"));
+  assert(original.length === 1 && continuations.length === 1, "restart restored the original pair");
+  const sid = original[0].id;
+  const mark = readLog().length;
+  const history = await followUp(sid, "verify terminal state");
+  assert(lastReply(history) === "MOCK-OK rules=1", "restarted server processed a new reply on the original");
+  assert(!pluginLogsSince(mark).some((l) => l.context?.sessionID === sid && l.message === "handoff_triggered"), "terminal marker prevents re-trigger after restart");
+  assert((await sessionInfo(sid)).title === "[已交接] case low", "terminal title survives restart");
+  const after = (await listSessions()).filter((s) => s.title.endsWith("接棒：case low"));
+  assert(after.length === 1 && after[0].id === continuations[0].id, "restart keeps the same single continuation");
+}
+
 await sleep(500);
 if (mode === "default") await runDefaultMode();
+else if (mode === "restart") await runRestartMode();
 else await runTriggerMode();
 
 console.log("\nALL E2E CHECKS PASSED");
