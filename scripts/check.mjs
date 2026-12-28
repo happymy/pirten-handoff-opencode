@@ -459,8 +459,9 @@ async function withHandoff(run) {
   const calls = [];
   const state = {
     title: "[交接中 · 助手 78/100 · 提问 1/2 · 105] fixture",
-    messages, calls, file: path.join(directory, "HANDOFF.md"),
+    messages, calls, model, file: path.join(directory, "HANDOFF.md"),
     emit: (type = "session.step.ended") => events.emit("event", { type, location, data: { sessionID } }),
+    signal: (name) => events.emit(name),
     wait: (name) => once(events, name, { signal: AbortSignal.timeout(3000) }),
     marker: () => markers.get(`handoff/${sessionID}`),
   };
@@ -532,4 +533,116 @@ for (const failure of ["create", "write", "prompt"]) {
     assert.deepEqual(s.calls.slice(attempted.length), ["interrupt", "generate", "接棒：fixture", "prompt"]);
   }));
 }
+await checkAsync("overlapping work refreshes the summary once without interrupting a new prompt", () => withHandoff(async (s, session) => {
+  const late = { type: "assistant", id: "late", model: s.messages.at(-1).model, time: { created: 1 }, content: [] };
+  s.messages.push(late);
+  const started = s.wait("generating");
+  const release = s.wait("release");
+  let generated = 0;
+  session.generate = async () => {
+    generated++;
+    if (generated === 1) {
+      s.signal("generating");
+      s.emit("session.step.ended");
+      await release;
+      return { text: "# Stale" };
+    }
+    return { text: "# Updated" };
+  };
+  s.emit();
+  await started;
+  assert.equal(s.title, "[交接中 · 助手 79/100 · 提问 1/2 · 用量未知] fixture");
+  await s.send("new work");
+  assert.equal(s.title, "[交接中 · 助手 79/100 · 提问 2/2 · 用量未知] fixture");
+  const tool = { type: "tool", state: { status: "running" } };
+  Object.assign(late, reply, { time: { created: 1, completed: 2 } });
+  s.messages.push(question("new work"), { type: "assistant", model: late.model, time: { created: 3 }, content: [tool] });
+  const settled = Promise.race([s.wait("settling"), s.wait("done")]);
+  s.signal("release");
+  await settled;
+  assert.deepEqual(s.calls, ["interrupt"], "no continuation while another tool is running");
+  tool.state.status = "completed";
+  s.emit("session.tool.success");
+  await new Promise(setImmediate);
+  assert.equal(generated, 1, "wait for the overlapping step to finish");
+  Object.assign(s.messages.at(-1), { finish: "stop", time: { created: 3, completed: 4 } });
+  const done = s.wait("done");
+  s.emit();
+  s.emit();
+  await done;
+  assert.equal(generated, 2);
+  assert.equal(await readFile(s.file, "utf8"), "# Updated\n");
+  assert.deepEqual(s.calls, ["interrupt", "接棒：fixture", "prompt"]);
+}));
+
+await checkAsync("new user input during lookup is never interrupted by a stale trigger", () => withHandoff(async (s, session) => {
+  const get = session.get;
+  session.get = () => {
+    session.get = get;
+    s.messages.push(question("new request"));
+    return get();
+  };
+  const pending = Promise.race([s.wait("settling"), s.wait("done")]);
+  s.emit();
+  await pending;
+  await new Promise(setImmediate);
+  assert.deepEqual(s.calls, []);
+  s.messages.push({ ...reply, model: s.model, id: "answer" });
+  const done = s.wait("done");
+  s.emit();
+  await done;
+  assert.deepEqual(s.calls, ["generate", "接棒：fixture", "prompt"]);
+}));
+
+await checkAsync("stale end events cannot interrupt a newer in-flight user turn", () => withHandoff(async (s) => {
+  const answer = { type: "assistant", id: "answer", time: { created: 3 }, model: s.model, content: [] };
+  s.messages.push(question("new request"), answer);
+  s.emit();
+  await new Promise(setImmediate);
+  assert.deepEqual(s.calls, []);
+  Object.assign(answer, reply, { time: { created: 3, completed: 4 } });
+  const done = s.wait("done");
+  s.emit();
+  await done;
+  assert.deepEqual(s.calls, ["generate", "接棒：fixture", "prompt"]);
+}));
+
+await checkAsync("a tool starting during lookup finishes before the sole interrupt", () => withHandoff(async (s, session) => {
+  const tool = { type: "tool", state: { status: "streaming" } };
+  const get = session.get;
+  session.get = () => {
+    session.get = get;
+    s.messages.push({ type: "assistant", model: s.model, id: "tool", finish: "tool-calls", content: [tool] });
+    return get();
+  };
+  s.emit();
+  await new Promise(setImmediate);
+  assert.deepEqual(s.calls, []);
+  tool.state.status = "completed";
+  const done = s.wait("done");
+  s.emit("session.tool.success");
+  await done;
+  assert.deepEqual(s.calls, ["interrupt", "generate", "接棒：fixture", "prompt"]);
+}));
+
+await checkAsync("late completed work refreshes a 180K handoff even after usage drops", () => withHandoff(async (s, session) => {
+  s.messages.splice(1, 64, question("second request"));
+  s.messages.at(-1).tokens = { total: 180_288 };
+  session.generate = () => {
+    const first = !s.calls.includes("generate");
+    s.calls.push("generate");
+    if (first) {
+      s.messages.push({ ...reply, id: "late", model: s.model, tokens: { total: 177_316 } });
+      s.emit();
+      s.emit();
+    }
+    return { text: first ? "# Stale" : "# Latest" };
+  };
+  const done = s.wait("done");
+  s.emit();
+  await done;
+  assert.deepEqual(s.calls, ["interrupt", "generate", "generate", "接棒：fixture", "prompt"]);
+  assert.equal(await readFile(s.file, "utf8"), "# Latest\n");
+}));
+
 console.log(`\n${passed} checks passed`);

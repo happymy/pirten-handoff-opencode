@@ -324,7 +324,16 @@ function handoffKey(sessionID) {
 }
 
 function isPendingHandoff(marker) {
-  return ["deferred", "priming", "warming", "retry", "prompt_failed"].includes(marker?.status) && marker.reason !== "turns";
+  return ["deferred", "priming", "warming", "retry", "prompt_failed", "settling"].includes(marker?.status) && marker.reason !== "turns";
+}
+
+function hasActiveTool(messages) {
+  return messages.some((m) => m.type === "assistant" && m.content?.some((part) => part.type === "tool" &&
+    (part.state?.status === "running" || part.state?.status === "streaming")));
+}
+
+function unfinishedStep(messages) {
+  return messages.some((m) => m.type === "assistant" && m.time && !m.time.completed && !m.finish && !m.error);
 }
 
 function compactKey(sessionID) {
@@ -346,7 +355,7 @@ export function createPlugin(ctx) {
       const directory = context.location?.directory;
       const busy = new Set();
       const recheck = new Map();
-      const waitingForTools = new Map();
+      const waiting = new Map();
       const highUsage = new Set();
       const noLimitLogged = new Set();
       const excluded = new Set(options.excludedProviderIDs.map((id) => id.toLowerCase()));
@@ -503,6 +512,32 @@ export function createPlugin(ctx) {
             ? { status: "prompt_failed", newSessionID }
             : { status: "retry", reason, step: message.id ?? counts.assistants });
         }
+        async function changedDuringSwitch(beforeInterrupt) {
+          let latest;
+          try {
+            latest = await context.session.context({ sessionID });
+          } catch (error) {
+            log("WARN", "session_context_failed", { sessionID, error: safeError(error) });
+          }
+          if (!Array.isArray(latest)) {
+            await failed();
+            return true;
+          }
+          const current = conversationCounts(latest);
+          const fill = latestContextFill(latest);
+          const newInput = current.questions !== counts.questions || latest.at(-1)?.type === "user" ||
+            (beforeInterrupt && fill && latest.slice(fill.index + 1).some((m) => m.type === "user"));
+          if (!newInput && !hasActiveTool(latest) &&
+              (beforeInterrupt || (current.assistants === counts.assistants && !unfinishedStep(latest)))) return false;
+
+          // A session interrupt is process-local; never replay it against a newer user request.
+          const status = beforeInterrupt && !newInput ? "deferred" : "settling";
+          await context.storage.set(key, { status, reason });
+          await showProgress(sessionID, { title: oldTitle }, current, fill?.totalTokens ?? 0, "待交接");
+          if (!recheck.has(sessionID)) recheck.set(sessionID, false);
+          log("INFO", "handoff_waiting_for_activity", { sessionID, status, ...current });
+          return true;
+        }
         const continuing = existing?.status === "priming" || existing?.status === "warming";
         if (!continuing) {
           try {
@@ -531,7 +566,8 @@ export function createPlugin(ctx) {
         }
 
         const targetDir = sessionInfo?.location?.directory || directory;
-        if (canSwitch) {
+        if (canSwitch && existing?.status !== "settling") {
+          if (await changedDuringSwitch(true)) return;
           try {
             const result = await context.session.interrupt({ sessionID, resume: false });
             log("INFO", "old_session_interrupted", { sessionID, interrupted: result?.interrupted === true });
@@ -553,6 +589,7 @@ export function createPlugin(ctx) {
               log("WARN", "handoff_generate_failed", { sessionID });
             }
           }
+          if (canSwitch && await changedDuringSwitch(false)) return;
           source = content ? "model" : "fallback";
           if (!content) {
             content = fallbackHandoff({
@@ -719,8 +756,8 @@ export function createPlugin(ctx) {
           return;
         }
         busy.add(sessionID);
-        const pending = waitingForTools.get(sessionID);
-        waitingForTools.delete(sessionID);
+        const pending = waiting.get(sessionID);
+        waiting.delete(sessionID);
         try {
           let messages;
           try {
@@ -761,7 +798,7 @@ export function createPlugin(ctx) {
           const ratio = fill.totalTokens / limit.value;
           if (pirten) {
             const existing = await context.storage.get(handoffKey(sessionID));
-            if (existing && !["deferred", "snapshot", "priming", "warming", "retry"].includes(existing.status)) return;
+            if (existing && !["deferred", "snapshot", "priming", "warming", "retry", "settling"].includes(existing.status)) return;
             if (fill.totalTokens >= WARN_TOKENS) highUsage.add(sessionID);
             else if (fill.totalTokens) highUsage.delete(sessionID);
             const counts = conversationCounts(messages);
@@ -774,9 +811,10 @@ export function createPlugin(ctx) {
             else if (!reason || reason === "turns") {
               reason = handoffReason(messages, fill.totalTokens, ratio, options.threshold, counts.assistants) ?? reason;
             }
-            if (reason && messages.some((m) => m.type === "assistant" && m.content?.some((part) => part.type === "tool" &&
-              (part.state?.status === "running" || part.state?.status === "streaming")))) {
-              waitingForTools.set(sessionID, reason);
+            const last = messages.at(-1);
+            if (reason && (hasActiveTool(messages) || (existing?.status === "settling" &&
+                (unfinishedStep(messages) || last?.type === "user" || last?.finish === "tool-calls")))) {
+              waiting.set(sessionID, reason);
               return;
             }
             if (!reason || (existing && reason === "turns") || (deferred && existing.status === "deferred" && !counts.eligible)) {
@@ -827,7 +865,8 @@ export function createPlugin(ctx) {
               event.type === "session.retry.scheduled") && isContextLimitError(event.data.error);
             const toolEnded = event.type === "session.tool.success" || event.type === "session.tool.failed";
             if (rejected || event.type === "session.step.ended" || event.type === "session.step.failed" ||
-                (toolEnded && (waitingForTools.has(sessionID) || busy.has(sessionID)))) {
+                (toolEnded && (waiting.has(sessionID) || busy.has(sessionID))) ||
+                (event.type === "session.idle" && (waiting.has(sessionID) || busy.has(sessionID)))) {
               void checkSession(sessionID, rejected);
             } else if (event.type === "session.compaction.ended" || event.type === "session.compaction.failed") {
               void clearPendingCompaction(sessionID, event.type).catch((error) => {
