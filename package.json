@@ -2,6 +2,7 @@
   "name": "pirten-handoff",
   "version": "1.0.0",
   "private": true,
+  "license": "MIT",
   "description": "OpenCode V2 server plugin: automatic HANDOFF/session handoff for pirten, one-shot manual compaction for other providers",
   "type": "module",
   "exports": {

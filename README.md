@@ -94,3 +94,7 @@ node scripts/stop-test.mjs --clean
 - 触发点只在 `session.step.ended` / `session.step.failed`，单个长时间 step 不会中途触发。
 - `HANDOFF.md` 写入 `session.location.directory`（缺失回退 `ctx.location.directory`）；模型生成失败写兜底模板并记 `handoff_generate_fallback`。
 - 日志为 server stdout/stderr 的 JSON 行（`service: "pirten-handoff"`），错误经 `safeError` 脱敏，不输出 Key/Token。
+
+## 许可
+
+[MIT](./LICENSE)

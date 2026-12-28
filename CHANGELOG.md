@@ -10,6 +10,7 @@
   - 阈值判定、limit 解析与 `pirtenProviderIDs` / `pirtenBaseURLs` / `excludedProviderIDs` 选项。
 - `scripts/`：`check.mjs`、`mock-openai.mjs`、`start-test.mjs`、`stop-test.mjs`、`e2e.mjs`（只使用本地 mock 与隔离 XDG）。
 - `README.md`：配置、口径、重测步骤、通知与已知限制。
+- `LICENSE`：MIT 许可证（`package.json` 同步 `"license": "MIT"`）。
 
 ### 配置变更
 
