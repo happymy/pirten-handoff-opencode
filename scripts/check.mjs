@@ -1,6 +1,7 @@
 // Unit self-check for the pure helpers exported by ../index.js (no test framework).
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { EventEmitter, on, once } from "node:events";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import plugin, { __test, DEFAULTS, PIRTEN_DEFAULT_LIMIT, HANDOFF_PROMPT } from "../index.js";
@@ -375,17 +376,14 @@ async function checkSnapshotUpgrade(trigger) {
     session: {
       hook(name, callback) { if (name === "context") hook = callback; return { dispose() {} }; },
       context: () => messages,
-      get: () => ({ location, model, title: "fixture" }),
+      get: () => ({ location, model, title: titles.at(-1) ?? "fixture" }),
       interrupt(input) { interruptions.push(input); return { interrupted: true }; },
       generate() {
         titleAtSummary = titles.at(-1);
         summaries.push(interruptions.length);
         return { text: "# Test summary" };
       },
-      create() {
-        if (trigger === "create failure") throw new Error("unavailable");
-        return { id: "next" };
-      },
+      create: () => ({ id: "next" }),
       prompt: (input) => prompts.push(input),
       update: ({ title }) => titles.push(title),
     },
@@ -436,11 +434,6 @@ async function checkSnapshotUpgrade(trigger) {
     await done;
     const expected = trigger === "tokens" ? "助手 39/100 · 提问 2/2 · 180K" : `助手 79/100 · 提问 ${trigger === "assistants" ? 1 : 2}/2 · 用量未知`;
     assert.equal(titleAtSummary, `[交接中 · ${expected}] fixture`, "show the triggering count before waiting for the summary");
-    if (trigger === "create failure") {
-      assert.equal(titles.at(-1), `[待交接 · ${expected}] fixture`);
-      assert.deepEqual(prompts, []);
-      return;
-    }
     assert.equal(titles.at(-1), "[已交接] fixture");
     assert.deepEqual(summaries, [0, 1], "save a snapshot first, then refresh it once after interrupting");
     assert.deepEqual(interruptions, [{ sessionID, resume: false }]);
@@ -454,5 +447,89 @@ async function checkSnapshotUpgrade(trigger) {
 for (const trigger of ["tokens", "assistants", "legacy snapshot"]) {
   await checkAsync(`78-turn snapshot then ${trigger} switches once despite duplicate events`, () => checkSnapshotUpgrade(trigger));
 }
-await checkAsync("failed creation clears the in-progress title", () => checkSnapshotUpgrade("create failure"));
+
+async function withHandoff(run) {
+  const directory = await mkdtemp(path.join(tmpdir(), "pirten-handoff-race-"));
+  const location = { directory };
+  const sessionID = "original";
+  const model = { providerID: "pirten", id: "test" };
+  const events = new EventEmitter();
+  const messages = [question("task"), ...replies(78), { ...reply, id: "step79", model }];
+  const markers = new Map();
+  const calls = [];
+  const state = {
+    title: "[交接中 · 助手 78/100 · 提问 1/2 · 105] fixture",
+    messages, calls, file: path.join(directory, "HANDOFF.md"),
+    emit: (type = "session.step.ended") => events.emit("event", { type, location, data: { sessionID } }),
+    wait: (name) => once(events, name, { signal: AbortSignal.timeout(3000) }),
+    marker: () => markers.get(`handoff/${sessionID}`),
+  };
+  const session = {
+    hook(name, fn) { if (name === "prompt") state.send = (text) => fn({ sessionID, prompt: { text } }); return { dispose() {} }; },
+    context: () => [...messages],
+    get: () => ({ location, model, title: state.title }),
+    update({ title }) { state.title = title; },
+    interrupt() { calls.push("interrupt"); return { interrupted: true }; },
+    generate() { calls.push("generate"); return { text: "# Summary" }; },
+    create({ title }) { calls.push(title); return { id: "next" }; },
+    prompt() { calls.push("prompt"); },
+  };
+  const dispose = await plugin.setup({
+    location, session, model: { list: () => [] },
+    storage: {
+      get: key => markers.get(key),
+      set(key, value) { markers.set(key, value); events.emit(value.status); },
+      remove(key) { markers.delete(key); events.emit("removed"); },
+    },
+    event: { async *subscribe({ signal }) {
+      for await (const [event] of on(events, "event", { signal })) yield event;
+    } },
+  });
+  try {
+    await run(state, session);
+  } finally {
+    dispose();
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+for (const failure of ["create", "write", "prompt"]) {
+  await checkAsync(`${failure} failure stays pending across duplicate events and new input`, () => withHandoff(async (s, session) => {
+    if (failure === "write") await mkdir(s.file);
+    else {
+      const attempt = session[failure];
+      session[failure] = (input) => { attempt(input); throw new Error("unavailable"); };
+    }
+    const failed = s.wait(failure === "prompt" ? "prompt_failed" : "retry");
+    s.emit();
+    s.emit();
+    await failed;
+    await new Promise(setImmediate);
+    const attempted = ["interrupt", "generate"];
+    if (failure !== "write") attempted.push("接棒：fixture");
+    if (failure === "prompt") attempted.push("prompt");
+    assert.deepEqual(s.calls, attempted, "duplicate events must not retry a failed switch");
+    assert.equal(s.title, "[待交接 · 助手 79/100 · 提问 1/2 · 用量未知] fixture");
+    await s.send("继续");
+    assert.equal(s.title, "[待交接 · 助手 79/100 · 提问 2/2 · 用量未知] fixture");
+    s.messages.push(question("继续"), { ...reply, id: "step80", model: s.messages.at(-1).model });
+    if (failure === "prompt") {
+      s.emit();
+      await new Promise(setImmediate);
+      assert.deepEqual(s.marker(), { status: "prompt_failed", newSessionID: "next" });
+      assert.deepEqual(s.calls, attempted);
+      return;
+    }
+    if (failure === "write") await rm(s.file, { recursive: true });
+    session.create = ({ title }) => { s.calls.push(title); return { id: "next" }; };
+    const done = s.wait("done");
+    s.emit();
+    await done;
+    s.emit();
+    await s.send("继续");
+    await new Promise(setImmediate);
+    assert.equal(s.title, "[已交接] fixture");
+    assert.deepEqual(s.calls.slice(attempted.length), ["interrupt", "generate", "接棒：fixture", "prompt"]);
+  }));
+}
 console.log(`\n${passed} checks passed`);

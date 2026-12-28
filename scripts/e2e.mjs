@@ -269,6 +269,25 @@ async function runTriggerMode() {
     assert(retry.some((l) => l.message === "handoff_complete" && l.context?.sessionID === sid), "checkpoint retries after write failure");
   }
 
+  {
+    console.log("case eligible handoff write failure and retry");
+    const { sid } = await createCase({ providerID: "pirten-mock", modelID: "mock-pirten-low", text: "prepare", title: "qualified" });
+    for (let n = 2; n < 15; n++) await followUp(sid, `prepare ${n}`);
+    fs.rmSync(handoffPath);
+    fs.mkdirSync(handoffPath);
+    const mark = readLog().length;
+    await followUp(sid, "mock safety boundary");
+    const pending = (await sessionInfo(sid)).title;
+    assert(pending === "[待交接 · 助手 15/100 · 提问 15/2 · 200K] qualified", "qualified write failure restores pending title", pending);
+    assert(!(await listSessions()).some((s) => s.title.endsWith("接棒：qualified")), "no continuation for a blocked path");
+    fs.rmdirSync(handoffPath);
+    await followUp(sid, "low usage retry");
+    const logs = await waitForLog(mark, (l) => l.message === "handoff_complete" && l.context?.sessionID === sid);
+    assert(logs.filter((l) => l.message === "old_session_interrupted" && l.context?.sessionID === sid).length === 2, "one interrupt per distinct attempt");
+    assert((await sessionInfo(sid)).title === "[已交接] qualified", "pending switch survives a low-usage reply");
+    assert((await listSessions()).filter((s) => s.title.endsWith("接棒：qualified")).length === 1, "exactly one continuation after retry");
+  }
+
   // 5. other provider low: no trigger
   {
     console.log("case other low (no trigger)");

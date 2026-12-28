@@ -324,7 +324,7 @@ function handoffKey(sessionID) {
 }
 
 function isPendingHandoff(marker) {
-  return ["deferred", "priming", "warming"].includes(marker?.status) && marker.reason !== "turns";
+  return ["deferred", "priming", "warming", "retry", "prompt_failed"].includes(marker?.status) && marker.reason !== "turns";
 }
 
 function compactKey(sessionID) {
@@ -478,24 +478,37 @@ export function createPlugin(ctx) {
         const sessionInfo = await context.session.get({ sessionID });
         const model = [...messages].reverse().find((item) => item.type === "assistant" && item.model?.providerID && item.model?.id)?.model ?? sessionInfo?.model;
         if (!model?.providerID || excluded.has(String(model.providerID).toLowerCase()) || !(await pirtenProvider(model.providerID))) return;
-        let deferred = false;
+        let status;
         try {
-          deferred = isPendingHandoff(await context.storage.get(handoffKey(sessionID)));
+          const marker = await context.storage.get(handoffKey(sessionID));
+          if (marker?.status === "done") return;
+          if (isPendingHandoff(marker)) status = "待交接";
+          else if (marker?.status === "started" && marker.switching) status = "交接中";
         } catch (error) {
           log("WARN", "handoff_marker_read_failed", { sessionID, error: safeError(error) });
         }
         const fill = latestContextFill(messages);
-        await showProgress(sessionID, sessionInfo, conversationCounts([...messages, { type: "user", text, metadata }]), fill?.totalTokens ?? 0, deferred && "待交接");
+        await showProgress(sessionID, sessionInfo, conversationCounts([...messages, { type: "user", text, metadata }]), fill?.totalTokens ?? 0, status);
       });
 
       async function triggerHandoff({ sessionID, model, totalTokens, ratio, limit, message, reason, messages, counts, sessionInfo, existing }) {
         const key = handoffKey(sessionID);
         const startedAt = Date.now();
+        const oldTitle = redact(taskTitle(sessionInfo?.title));
+        const canSwitch = reason !== "turns" && counts.eligible;
+        async function failed(newSessionID) {
+          if (!canSwitch) return context.storage.remove(key);
+          await showProgress(sessionID, { title: oldTitle }, counts, totalTokens, "待交接");
+          await context.storage.set(key, newSessionID
+            ? { status: "prompt_failed", newSessionID }
+            : { status: "retry", reason, step: message.id ?? counts.assistants });
+        }
         const continuing = existing?.status === "priming" || existing?.status === "warming";
         if (!continuing) {
           try {
             await context.storage.set(key, {
               status: "started",
+              switching: canSwitch,
               at: startedAt,
               model: `${model.providerID}/${model.id}`,
             });
@@ -517,22 +530,18 @@ export function createPlugin(ctx) {
           });
         }
 
-        const oldTitle = redact(taskTitle(sessionInfo?.title));
         const targetDir = sessionInfo?.location?.directory || directory;
-        const canSwitch = reason !== "turns" && counts.eligible;
         if (canSwitch) {
           try {
             const result = await context.session.interrupt({ sessionID, resume: false });
             log("INFO", "old_session_interrupted", { sessionID, interrupted: result?.interrupted === true });
           } catch (error) {
             log("ERROR", "old_session_interrupt_failed", { sessionID, error: safeError(error) });
-            await context.storage.remove(key);
-            return;
+            return failed();
           }
         }
 
         if (canSwitch) await showProgress(sessionID, sessionInfo, counts, totalTokens, "交接中");
-        const showPending = () => showProgress(sessionID, sessionInfo, counts, totalTokens, "待交接");
         let source = existing?.handoffSource;
         if (!continuing) {
           let content;
@@ -578,9 +587,7 @@ export function createPlugin(ctx) {
             });
           } catch (error) {
             log("ERROR", "handoff_write_failed", { sessionID, code: error?.code });
-            if (canSwitch) await showPending();
-            await context.storage.remove(key);
-            return;
+            return failed();
           }
         }
 
@@ -653,10 +660,7 @@ export function createPlugin(ctx) {
           });
         } catch (error) {
           log("ERROR", "handoff_session_failed", { sessionID, error: safeError(error) });
-          await showPending();
-          if (!newSessionID) await context.storage.remove(key);
-          else await context.storage.set(key, { status: "prompt_failed", newSessionID });
-          return;
+          return failed(newSessionID);
         }
 
         const notifyTarget = newSessionID;
@@ -757,10 +761,11 @@ export function createPlugin(ctx) {
           const ratio = fill.totalTokens / limit.value;
           if (pirten) {
             const existing = await context.storage.get(handoffKey(sessionID));
-            if (existing && !["deferred", "snapshot", "priming", "warming"].includes(existing.status)) return;
+            if (existing && !["deferred", "snapshot", "priming", "warming", "retry"].includes(existing.status)) return;
             if (fill.totalTokens >= WARN_TOKENS) highUsage.add(sessionID);
             else if (fill.totalTokens) highUsage.delete(sessionID);
             const counts = conversationCounts(messages);
+            if (existing?.status === "retry" && existing.step === (fill.message.id ?? counts.assistants)) return;
             const sessionInfo = await context.session.get({ sessionID });
             const overflow = rejected || isContextLimitError(fill.message.error);
             const deferred = isPendingHandoff(existing);
