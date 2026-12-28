@@ -218,12 +218,13 @@ function conversationCounts(messages) {
 }
 
 function taskTitle(title) {
-  return title.replace(/^\[(?:待交接 · )?助手 \d+\/\d+ · 提问 \d+\/2 · [^\]]+\] /, "");
+  const task = title?.replace(/^\[(?:(?:待交接|交接中) · )?助手 \d+\/\d+ · 提问 \d+\/2 · [^\]]+\] /, "");
+  return task?.trim() ? task : "未命名会话";
 }
 
-function progressTitle(title, { assistants, questions }, tokens, deferred) {
+function progressTitle(title, { assistants, questions }, tokens, status) {
   const usage = tokens >= 1000 ? `${Math.floor(tokens / 1000)}K` : tokens || "用量未知";
-  return `[${deferred ? "待交接 · " : ""}助手 ${assistants}/${ASSISTANT_LIMIT} · 提问 ${questions}/${MIN_QUESTIONS} · ${usage}] ${taskTitle(title)}`;
+  return `[${status ? `${status} · ` : ""}助手 ${assistants}/${ASSISTANT_LIMIT} · 提问 ${questions}/${MIN_QUESTIONS} · ${usage}] ${taskTitle(title)}`;
 }
 
 /**
@@ -452,9 +453,9 @@ export function createPlugin(ctx) {
         }
       }
 
-      async function showProgress(sessionID, session, counts, tokens, deferred) {
-        if (!session?.title || session.title.startsWith("[已交接] ")) return;
-        const title = progressTitle(session.title, counts, tokens, deferred);
+      async function showProgress(sessionID, session, counts, tokens, status) {
+        if (!session || session.title?.startsWith("[已交接] ")) return;
+        const title = progressTitle(session.title, counts, tokens, status);
         if (title === session.title) return;
         try {
           await context.session.update({ sessionID, title });
@@ -484,7 +485,7 @@ export function createPlugin(ctx) {
           log("WARN", "handoff_marker_read_failed", { sessionID, error: safeError(error) });
         }
         const fill = latestContextFill(messages);
-        await showProgress(sessionID, sessionInfo, conversationCounts([...messages, { type: "user", text, metadata }]), fill?.totalTokens ?? 0, deferred);
+        await showProgress(sessionID, sessionInfo, conversationCounts([...messages, { type: "user", text, metadata }]), fill?.totalTokens ?? 0, deferred && "待交接");
       });
 
       async function triggerHandoff({ sessionID, model, totalTokens, ratio, limit, message, reason, messages, counts, sessionInfo, existing }) {
@@ -516,7 +517,7 @@ export function createPlugin(ctx) {
           });
         }
 
-        const oldTitle = redact(taskTitle(sessionInfo?.title || sessionID));
+        const oldTitle = redact(taskTitle(sessionInfo?.title));
         const targetDir = sessionInfo?.location?.directory || directory;
         const canSwitch = reason !== "turns" && counts.eligible;
         if (canSwitch) {
@@ -530,6 +531,8 @@ export function createPlugin(ctx) {
           }
         }
 
+        if (canSwitch) await showProgress(sessionID, sessionInfo, counts, totalTokens, "交接中");
+        const showPending = () => showProgress(sessionID, sessionInfo, counts, totalTokens, "待交接");
         let source = existing?.handoffSource;
         if (!continuing) {
           let content;
@@ -575,6 +578,7 @@ export function createPlugin(ctx) {
             });
           } catch (error) {
             log("ERROR", "handoff_write_failed", { sessionID, code: error?.code });
+            if (canSwitch) await showPending();
             await context.storage.remove(key);
             return;
           }
@@ -593,7 +597,7 @@ export function createPlugin(ctx) {
             model: `${model.providerID}/${model.id}`,
           };
           await context.storage.set(key, marker);
-          await showProgress(sessionID, sessionInfo, counts, totalTokens, status !== "snapshot");
+          await showProgress(sessionID, sessionInfo, counts, totalTokens, status !== "snapshot" && "待交接");
           if (status === "priming" && counts.questions < MIN_QUESTIONS && (existing?.triggerCount ?? 0) < MIN_QUESTIONS) {
             try {
               const triggerCount = (existing?.triggerCount ?? 0) + 1;
@@ -649,6 +653,7 @@ export function createPlugin(ctx) {
           });
         } catch (error) {
           log("ERROR", "handoff_session_failed", { sessionID, error: safeError(error) });
+          await showPending();
           if (!newSessionID) await context.storage.remove(key);
           else await context.storage.set(key, { status: "prompt_failed", newSessionID });
           return;
@@ -770,7 +775,7 @@ export function createPlugin(ctx) {
               return;
             }
             if (!reason || (existing && reason === "turns") || (deferred && existing.status === "deferred" && !counts.eligible)) {
-              await showProgress(sessionID, sessionInfo, counts, fill.totalTokens, deferred);
+              await showProgress(sessionID, sessionInfo, counts, fill.totalTokens, deferred && "待交接");
               return;
             }
             const users = messages.filter((m) => m.type === "user");

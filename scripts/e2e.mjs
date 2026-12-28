@@ -133,6 +133,11 @@ async function runTriggerMode() {
     assert(notices.length === 0, "context rejection stores recovery without starting a plugin prompt");
   }
 
+  {
+    const { sid } = await createCase({ providerID: "pirten-mock", modelID: "mock-pirten-low", text: "untitled task" });
+    assert((await sessionInfo(sid)).title === "[助手 1/100 · 提问 1/2 · 105] 未命名会话", "untitled session shows metrics without prompt text");
+  }
+
   // 1. pirten below threshold: no trigger
   {
     console.log("case pirten low (no trigger)");

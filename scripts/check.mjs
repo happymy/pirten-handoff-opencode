@@ -224,6 +224,7 @@ try {
     { type: "assistant", model: { providerID: "pirten", id: "test" }, finish: "stop", content: [{ type: "text", text: "ok" }] },
   ];
   const promptUpdates = [];
+  let promptTitle = "[助手 1/15 · 提问 1/2 · 用量未知] prompt";
   let promptHook;
   const promptDispose = await plugin.setup({
     location: { directory: promptDirectory },
@@ -232,7 +233,7 @@ try {
     session: {
       hook(name, callback) { if (name === "prompt") promptHook = callback; return { dispose() {} }; },
       context: () => promptMessages,
-      get: () => ({ location: { directory: promptDirectory }, model: { providerID: "pirten", id: "test" }, title: "[助手 1/15 · 提问 1/2 · 用量未知] prompt" }),
+      get: () => ({ location: { directory: promptDirectory }, model: { providerID: "pirten", id: "test" }, title: promptTitle }),
       update: (input) => promptUpdates.push(input),
     },
     storage: { get: () => undefined },
@@ -245,8 +246,15 @@ try {
   assert.equal(promptUpdates.at(-1)?.title, "[助手 1/100 · 提问 2/2 · 用量未知] prompt", "legacy notices remain excluded");
   await promptHook({ sessionID: "prompt-session", prompt: { text: "继续" } });
   assert.equal(promptUpdates.at(-1)?.title, "[助手 1/100 · 提问 3/2 · 用量未知] prompt");
-  promptDispose();
   console.log(`ok ${++passed} - prompt hook counts continue before assistant reply`);
+  await checkAsync("missing and blank titles still show progress without copying prompt text", async () => {
+    for (promptTitle of [undefined, "", "  "]) {
+      promptUpdates.length = 0;
+      await promptHook({ sessionID: "prompt-session", prompt: { text: "private request" } });
+      assert.equal(promptUpdates.at(-1)?.title, "[助手 1/100 · 提问 3/2 · 用量未知] 未命名会话");
+    }
+  });
+  promptDispose();
 } finally {
   await rm(promptDirectory, { recursive: true, force: true });
 }
@@ -350,6 +358,8 @@ async function checkSnapshotUpgrade(trigger) {
   const prompts = [];
   const interruptions = [];
   const summaries = [];
+  const titles = [];
+  let titleAtSummary;
   const storage = new Map();
   let hook;
   let saved, escalate;
@@ -368,12 +378,16 @@ async function checkSnapshotUpgrade(trigger) {
       get: () => ({ location, model, title: "fixture" }),
       interrupt(input) { interruptions.push(input); return { interrupted: true }; },
       generate() {
+        titleAtSummary = titles.at(-1);
         summaries.push(interruptions.length);
         return { text: "# Test summary" };
       },
-      create: () => ({ id: "next" }),
+      create() {
+        if (trigger === "create failure") throw new Error("unavailable");
+        return { id: "next" };
+      },
       prompt: (input) => prompts.push(input),
-      update() {},
+      update: ({ title }) => titles.push(title),
     },
     storage: {
       get: (key) => storage.get(key),
@@ -382,6 +396,7 @@ async function checkSnapshotUpgrade(trigger) {
         if (value.status !== "started") saved();
         if (value.status === "done") finish();
       },
+      remove(key) { storage.delete(key); finish(); },
     },
     event: { async *subscribe() {
       const step = { type: "session.step.ended", location, data: { sessionID } };
@@ -419,6 +434,14 @@ async function checkSnapshotUpgrade(trigger) {
     if (trigger === "legacy snapshot") storage.set(`handoff/${sessionID}`, { status: "deferred", reason: "turns" });
     escalate();
     await done;
+    const expected = trigger === "tokens" ? "助手 39/100 · 提问 2/2 · 180K" : `助手 79/100 · 提问 ${trigger === "assistants" ? 1 : 2}/2 · 用量未知`;
+    assert.equal(titleAtSummary, `[交接中 · ${expected}] fixture`, "show the triggering count before waiting for the summary");
+    if (trigger === "create failure") {
+      assert.equal(titles.at(-1), `[待交接 · ${expected}] fixture`);
+      assert.deepEqual(prompts, []);
+      return;
+    }
+    assert.equal(titles.at(-1), "[已交接] fixture");
     assert.deepEqual(summaries, [0, 1], "save a snapshot first, then refresh it once after interrupting");
     assert.deepEqual(interruptions, [{ sessionID, resume: false }]);
     assert.deepEqual(prompts, [{ sessionID: "next", text: HANDOFF_PROMPT }]);
@@ -431,4 +454,5 @@ async function checkSnapshotUpgrade(trigger) {
 for (const trigger of ["tokens", "assistants", "legacy snapshot"]) {
   await checkAsync(`78-turn snapshot then ${trigger} switches once despite duplicate events`, () => checkSnapshotUpgrade(trigger));
 }
+await checkAsync("failed creation clears the in-progress title", () => checkSnapshotUpgrade("create failure"));
 console.log(`\n${passed} checks passed`);
