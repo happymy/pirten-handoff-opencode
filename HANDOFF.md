@@ -1,29 +1,51 @@
-# 任务交接单（HANDOFF）
+# HANDOFF
 
 ## 任务目标与验收口径
 
-- 修复 Pirten 会话过早停止。助手与工具合计 78 次只保存快照；上下文达到 180K、比例阈值或服务端拒绝后，助手回复 ≥15 且真实提问 ≥2 才可中断并自动接棒。
-- 用户确认：首次待交接且恰有 1 条真实提问时，允许排入一条标明插件来源的通知。通知不增加真实提问，不主动唤醒模型；本轮仅用隔离 mock 验证。
+修复自动 handoff 只保存通知、未创建新会话的问题。
+
+验收要求：
+
+- 上下文风险后，峰值触发消息计为第 2 条用户消息。
+- warmup 消息不计入用户提问。
+- 逐条完成只读 warmup，并等待 assistant 完成事件。
+- 达到 15 条 assistant 且至少 2 条用户消息后，中断旧会话并只创建 1 个新会话。
+- 78 次只保存快照。
 
 ## 已完成改动
 
-- 基线 `c8d2220`，分支 `feat/auto-session-handoff`。接手时只有本文件存在未提交改动；用户已授权将代码和文档分两次在本地提交，不推送。
-- `index.js`：区分 `snapshot` 和 `deferred`，兼容旧版 `reason: "turns"` 标记。仅上下文风险且达标时调用 `session.interrupt`。待交接通知使用 `resume: false` 和 `metadata.source = "pirten-handoff"`，发送钩子与历史计数均排除通知。
-- `scripts/check.mjs`、`scripts/e2e.mjs`：补充快照后风险升级、重复事件、未达标不中断、工具续跑、通知入队和后续投递回归；同步 `README.md`、`CHANGELOG.md`。
+- 修复 `checkSession` 遗留的 `isDeferred` 调用。
+- 允许 `deferred`、`priming`、`warming` marker 继续回流。
+- 允许 `reason: "turns"` 快照后重新计算上下文风险。
+- 将 `existing` marker 传入 `triggerHandoff`。
+- 修复 warmup 状态重复生成 HANDOFF 和重置 `warmupIndex` 的问题。
+- 添加状态机回归测试，覆盖峰值触发、warmup 递增和单次新会话创建。
+- 同步用户消息计数测试，确认 `HANDOFF_PROMPT` 计数、warmup 排除。
 
 ## 已验证状态
 
-- 修改前复现：未达标的 250K 错误仍触发中断、单独 78 次就切换、插件消息被计作第二条提问。
-- `node scripts/check.mjs`：20 项通过。`node scripts/e2e.mjs trigger`、`node scripts/e2e.mjs default` 在独立本地 mock 环境均通过，测试进程和临时目录已清理。
-- 已核验服务端收件箱、消息历史和标题；没有验证 OpenChamber 界面显示或 Pirten 后台评分。
+- `node scripts/check.mjs`：21 项通过。
+- 已确认状态机回归测试只生成一次 HANDOFF。
+- 已确认 warmupIndex 逐步递增。
+- 已确认达到 15 条 assistant 后只创建一个接棒会话。
+- 隔离 E2E `trigger`：全部通过。
+- 隔离 E2E `default`：全部通过。
+- 已验证上下文拒绝只写本地恢复记录，不启动插件 prompt。
+- 已验证工具完成后才继续 handoff，写入失败不会创建接棒会话，修复后可重试。
+- 隔离 OpenCode mock 服务已停止并清理。
+- 真实 Pirten 测试未运行。
 
 ## 下一步立刻执行
 
-1. 本轮授权范围内的修复与隔离验证已完成。用 `git log -2 --oneline` 和 `git status --short` 核对本地提交及工作区状态。
-2. 仅在用户另行授权时进行真实 Pirten 最短实测，核对通知显示、真实提问统计和交接时机。
+1. 再次运行 `node scripts/check.mjs`，确认最终 diff 未引入回归。
+2. 检查 `git diff` 和 `git status --short`，确认保留当前修改。
+3. 如需提交，先由用户明确授权；不要推送远程仓库。
 
 ## 关键约束与已排雷事项
 
-- 不读取或修改 OpenCode 配置，不切换全局插件或自动压缩开关，不自动发送“继续”凑轮次。
-- 通知可能先留在收件箱，下一次执行才进入历史。服务端已拒绝上下文时不要反复重试。自动快照可能覆盖本文件，接棒时核对实际差异。
-- 日志、测试和文档均不得包含凭据、私钥或个人隐私。
+- 不读取或修改 OpenCode 配置。
+- 不运行真实 Pirten 测试。
+- 仅使用隔离 mock 进行 E2E 验证。
+- warmup 只能执行只读检查。
+- 不要丢弃当前未提交的 `index.js`、`scripts/check.mjs` 和 `HANDOFF.md` 修改。
+- 不提交代码，不推送远程仓库。

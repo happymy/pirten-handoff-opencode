@@ -12,6 +12,25 @@ const WARN_TOKENS = 160_000;
 const TOKEN_LIMIT = 180_000;
 const LOCAL_ONLY_TOKENS = 200_000;
 const SKILL_MARKER = "[pirten-handoff:session-handoff]";
+const TRIGGER_SOURCE = `${SERVICE}-trigger`;
+const WARMUP_SOURCE = `${SERVICE}-warmup`;
+const WARMUP_PROMPTS = [
+  "只执行一个只读检查：查看当前项目根目录的文件名，然后简短报告。不要修改文件。",
+  "只执行一个只读检查：运行 git status --short --branch，然后简短报告。不要修改文件。",
+  "只执行一个只读检查：查看最近 3 条 git 提交的标题，然后简短报告。不要修改文件。",
+  "只执行一个只读检查：运行 git diff --stat，然后简短报告。不要修改文件。",
+  "只执行一个只读检查：确认当前 Git 分支名称，然后简短报告。不要修改文件。",
+  "只执行一个只读检查：列出 scripts 目录中的文件名，然后简短报告。不要修改文件。",
+  "只执行一个只读检查：读取 package.json 的项目名称和版本，然后简短报告。不要修改文件。",
+  "只执行一个只读检查：查看 README.md 的一级标题和章节标题，然后简短报告。不要修改文件。",
+  "只执行一个只读检查：查看 CHANGELOG.md 的最近一条记录标题，然后简短报告。不要修改文件。",
+  "只执行一个只读检查：运行 git log -5 --oneline，然后简短报告。不要修改文件。",
+  "只执行一个只读检查：运行 git diff --name-only HEAD，然后简短报告。不要修改文件。",
+  "只执行一个只读检查：确认工作区是否有未提交修改，然后简短报告。不要修改文件。",
+  "只执行一个只读检查：统计 scripts 目录下的文件数量，然后简短报告。不要修改文件。",
+  "只执行一个只读检查：列出项目根目录中的隐藏文件名，不要读取 OpenCode 配置，然后简短报告。不要修改文件。",
+  "只执行一个只读检查：概括当前任务涉及的文件名，不要读取凭据或修改文件。",
+];
 export const DEFAULTS = {
   enabled: true,
   threshold: 0.8,
@@ -181,7 +200,8 @@ function conversationCounts(messages) {
   for (const message of messages) {
     if (message.type === "user") {
       const text = message.text?.trim();
-      if (text && text !== HANDOFF_PROMPT && message.metadata?.source !== SERVICE) questions++;
+      const source = message.metadata?.source;
+      if (text && source !== SERVICE && source !== WARMUP_SOURCE) questions++;
       continue;
     }
     if (message.type !== "assistant" || message.error || message.finish === "error" ||
@@ -298,8 +318,8 @@ function handoffKey(sessionID) {
   return `handoff/${sessionID}`;
 }
 
-function isDeferred(marker) {
-  return marker?.status === "deferred" && marker.reason !== "turns";
+function isPendingHandoff(marker) {
+  return ["deferred", "priming", "warming"].includes(marker?.status) && marker.reason !== "turns";
 }
 
 function compactKey(sessionID) {
@@ -441,7 +461,7 @@ export function createPlugin(ctx) {
 
       const promptHook = await context.session.hook("prompt", async ({ sessionID, prompt, metadata }) => {
         const text = prompt?.text?.trim();
-        if (!sessionID || !text || text === HANDOFF_PROMPT || metadata?.source === SERVICE) return;
+        if (!sessionID || !text || metadata?.source === SERVICE || metadata?.source === WARMUP_SOURCE) return;
         let messages;
         try {
           messages = await context.session.context({ sessionID });
@@ -455,39 +475,42 @@ export function createPlugin(ctx) {
         if (!model?.providerID || excluded.has(String(model.providerID).toLowerCase()) || !(await pirtenProvider(model.providerID))) return;
         let deferred = false;
         try {
-          deferred = isDeferred(await context.storage.get(handoffKey(sessionID)));
+          deferred = isPendingHandoff(await context.storage.get(handoffKey(sessionID)));
         } catch (error) {
           log("WARN", "handoff_marker_read_failed", { sessionID, error: safeError(error) });
         }
         const fill = latestContextFill(messages);
-        await showProgress(sessionID, sessionInfo, conversationCounts([...messages, { type: "user", text }]), fill?.totalTokens ?? 0, deferred);
+        await showProgress(sessionID, sessionInfo, conversationCounts([...messages, { type: "user", text, metadata }]), fill?.totalTokens ?? 0, deferred);
       });
 
-      async function triggerHandoff({ sessionID, model, totalTokens, ratio, limit, message, reason, messages, counts, sessionInfo }) {
+      async function triggerHandoff({ sessionID, model, totalTokens, ratio, limit, message, reason, messages, counts, sessionInfo, existing }) {
         const key = handoffKey(sessionID);
         const startedAt = Date.now();
-        try {
-          await context.storage.set(key, {
-            status: "started",
-            at: startedAt,
-            model: `${model.providerID}/${model.id}`,
-          });
-        } catch (error) {
-          log("ERROR", "handoff_marker_write_failed", { sessionID, error: safeError(error) });
-          return;
-        }
+        const continuing = existing?.status === "priming" || existing?.status === "warming";
+        if (!continuing) {
+          try {
+            await context.storage.set(key, {
+              status: "started",
+              at: startedAt,
+              model: `${model.providerID}/${model.id}`,
+            });
+          } catch (error) {
+            log("ERROR", "handoff_marker_write_failed", { sessionID, error: safeError(error) });
+            return;
+          }
 
-        log("INFO", "handoff_triggered", {
-          sessionID,
-          reason,
-          ...counts,
-          providerID: model.providerID,
-          modelID: model.id,
-          tokens: totalTokens,
-          limit: limit.value,
-          limitSource: limit.source,
-          ratio: Number(ratio.toFixed(4)),
-        });
+          log("INFO", "handoff_triggered", {
+            sessionID,
+            reason,
+            ...counts,
+            providerID: model.providerID,
+            modelID: model.id,
+            tokens: totalTokens,
+            limit: limit.value,
+            limitSource: limit.source,
+            ratio: Number(ratio.toFixed(4)),
+          });
+        }
 
         const oldTitle = redact(taskTitle(sessionInfo?.title || sessionID));
         const targetDir = sessionInfo?.location?.directory || directory;
@@ -503,68 +526,95 @@ export function createPlugin(ctx) {
           }
         }
 
-        let content;
-        if (reason !== "context_limit" && totalTokens < LOCAL_ONLY_TOKENS) {
-          try {
-            const generated = await context.session.generate({ sessionID, prompt: HANDOFF_GENERATION_PROMPT });
-            content = redact(stripCodeFence(generated?.text));
-          } catch {
-            log("WARN", "handoff_generate_failed", { sessionID });
+        let source = existing?.handoffSource;
+        if (!continuing) {
+          let content;
+          if (reason !== "context_limit" && totalTokens < LOCAL_ONLY_TOKENS) {
+            try {
+              const generated = await context.session.generate({ sessionID, prompt: HANDOFF_GENERATION_PROMPT });
+              content = redact(stripCodeFence(generated?.text));
+            } catch {
+              log("WARN", "handoff_generate_failed", { sessionID });
+            }
           }
-        }
-        const source = content ? "model" : "fallback";
-        if (!content) {
-          content = fallbackHandoff({
-            sessionID,
-            title: oldTitle,
-            reason,
-            messages,
-            providerID: model.providerID,
-            modelID: model.id,
-            totalTokens,
-            limit: limit.value,
-            ratio,
-          });
-          log("WARN", "handoff_generate_fallback", { sessionID, reason });
-        }
+          source = content ? "model" : "fallback";
+          if (!content) {
+            content = fallbackHandoff({
+              sessionID,
+              title: oldTitle,
+              reason,
+              messages,
+              providerID: model.providerID,
+              modelID: model.id,
+              totalTokens,
+              limit: limit.value,
+              ratio,
+            });
+            log("WARN", "handoff_generate_fallback", { sessionID, reason });
+          }
 
-        const handoffPath = path.join(targetDir, "HANDOFF.md");
-        const tempPath = `${handoffPath}.${startedAt}.tmp`;
-        try {
-          await mkdir(targetDir, { recursive: true });
-          await writeFile(tempPath, content.slice(0, 200_000), { encoding: "utf8", flag: "wx" });
+          const handoffPath = path.join(targetDir, "HANDOFF.md");
+          const tempPath = `${handoffPath}.${startedAt}.tmp`;
           try {
-            await rename(tempPath, handoffPath);
+            await mkdir(targetDir, { recursive: true });
+            await writeFile(tempPath, content.slice(0, 200_000), { encoding: "utf8", flag: "wx" });
+            try {
+              await rename(tempPath, handoffPath);
+            } catch (error) {
+              await rm(tempPath, { force: true });
+              throw error;
+            }
+            log("INFO", "handoff_written", {
+              sessionID,
+              source,
+              bytes: Buffer.byteLength(content.slice(0, 200_000), "utf8"),
+            });
           } catch (error) {
-            await rm(tempPath, { force: true });
-            throw error;
+            log("ERROR", "handoff_write_failed", { sessionID, code: error?.code });
+            await context.storage.remove(key);
+            return;
           }
-          log("INFO", "handoff_written", {
-            sessionID,
-            source,
-            bytes: Buffer.byteLength(content.slice(0, 200_000), "utf8"),
-          });
-        } catch (error) {
-          log("ERROR", "handoff_write_failed", { sessionID, code: error?.code });
-          await context.storage.remove(key);
-          return;
         }
 
         if (!canSwitch) {
-          const status = reason === "turns" ? "snapshot" : "deferred";
-          await context.storage.set(key, { status, reason, at: startedAt, handoffSource: source });
-          await showProgress(sessionID, sessionInfo, counts, totalTokens, status === "deferred");
-          if (status === "deferred" && counts.questions === 1) {
+          const status = reason === "turns" || reason === "context_limit" ? "deferred" : counts.questions < MIN_QUESTIONS ? "priming" : "warming";
+          const marker = {
+            ...(existing || {}),
+            status,
+            reason,
+            at: existing?.at ?? startedAt,
+            handoffSource: source,
+            model: `${model.providerID}/${model.id}`,
+          };
+          await context.storage.set(key, marker);
+          await showProgress(sessionID, sessionInfo, counts, totalTokens, status !== "snapshot");
+          if (status === "priming" && counts.questions < MIN_QUESTIONS && (existing?.triggerCount ?? 0) < MIN_QUESTIONS) {
             try {
+              const triggerCount = (existing?.triggerCount ?? 0) + 1;
+              await context.storage.set(key, { ...marker, triggerCount });
               await context.session.prompt({
                 sessionID,
-                text: `[${SERVICE}] 已保存 HANDOFF.md，当前会话保留。真实提问 1/2，此插件通知不计入提问。`,
-                metadata: { source: SERVICE },
-                resume: false,
+                text: `[${SERVICE}] 已到达上下文峰值，请继续当前任务并简短报告一个只读检查结果。`,
+                metadata: { source: TRIGGER_SOURCE },
+                resume: true,
               });
-              log("INFO", "handoff_notice_queued", { sessionID });
+              log("INFO", "handoff_trigger_queued", { sessionID, triggerCount });
             } catch (error) {
               log("WARN", "handoff_notice_failed", { sessionID, error: safeError(error) });
+            }
+          } else if (status === "warming" && counts.assistants < MIN_ASSISTANTS) {
+            const index = existing?.warmupIndex ?? 0;
+            const text = WARMUP_PROMPTS[index];
+            if (!text) {
+              log("ERROR", "handoff_warmup_exhausted", { sessionID, ...counts });
+              return;
+            }
+            try {
+              await context.storage.set(key, { ...marker, warmupIndex: index + 1 });
+              await context.session.prompt({ sessionID, text, metadata: { source: WARMUP_SOURCE }, resume: true });
+              log("INFO", "handoff_warmup_queued", { sessionID, warmupIndex: index + 1, assistants: counts.assistants });
+            } catch (error) {
+              log("WARN", "handoff_warmup_failed", { sessionID, error: safeError(error) });
             }
           }
           log("INFO", `handoff_${status}`, { sessionID, reason, ...counts, handoffSource: source });
@@ -696,19 +746,19 @@ export function createPlugin(ctx) {
           const ratio = fill.totalTokens / limit.value;
           if (pirten) {
             const existing = await context.storage.get(handoffKey(sessionID));
-            if (existing && existing.status !== "deferred" && existing.status !== "snapshot") return;
+            if (existing && !["deferred", "snapshot", "priming", "warming"].includes(existing.status)) return;
             if (fill.totalTokens >= WARN_TOKENS) highUsage.add(sessionID);
             else if (fill.totalTokens) highUsage.delete(sessionID);
             const counts = conversationCounts(messages);
             const sessionInfo = await context.session.get({ sessionID });
             const overflow = rejected || isContextLimitError(fill.message.error);
-            const deferred = isDeferred(existing);
+            const deferred = isPendingHandoff(existing);
             let reason = pending ?? (deferred ? existing.reason : undefined);
             if (overflow) reason = "context_limit";
             else if (!reason || reason === "turns") {
               reason = handoffReason(messages, fill.totalTokens, ratio, options.threshold) ?? reason;
             }
-            if (!reason || (existing && reason === "turns") || (deferred && !counts.eligible)) {
+            if (!reason || (existing && reason === "turns") || (existing?.status === "deferred" && !counts.eligible)) {
               await showProgress(sessionID, sessionInfo, counts, fill.totalTokens, deferred);
               return;
             }
@@ -730,6 +780,7 @@ export function createPlugin(ctx) {
               messages,
               counts,
               sessionInfo,
+              existing,
               totalTokens: fill.totalTokens,
               ratio,
               limit,

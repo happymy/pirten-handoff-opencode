@@ -27,6 +27,12 @@ function check(name, fn) {
   console.log(`ok ${passed} - ${name}`);
 }
 
+async function checkAsync(name, fn) {
+  await fn();
+  passed += 1;
+  console.log(`ok ${passed} - ${name}`);
+}
+
 check("normalizeOptions defaults", () => {
   const o = normalizeOptions(undefined);
   assert.deepEqual(o, { ...DEFAULTS, warnings: [] });
@@ -176,14 +182,14 @@ check("14/2 and 15/1 wait; exactly 15/2 qualifies", () => {
 check("user prompts count when sent, including continue and consecutive messages", () => {
   const history = [question("one"), reply, question("继续"), question("补充")];
   assert.deepEqual(conversationCounts(history), { assistants: 1, questions: 3, eligible: false });
-  assert.deepEqual(conversationCounts([question(HANDOFF_PROMPT), question("短消息")]), { assistants: 0, questions: 1, eligible: false });
+  assert.deepEqual(conversationCounts([question(HANDOFF_PROMPT), question("短消息")]), { assistants: 0, questions: 2, eligible: false });
 });
 
-check("plugin messages cannot supply the second question even after 15 replies", () => {
-  const notice = { ...question("plugin status"), metadata: { source: "pirten-handoff" } };
-  const history = [question("task"), ...replies(15), notice];
-  assert.deepEqual(conversationCounts(history), { assistants: 15, questions: 1, eligible: false });
-  assert.equal(conversationCounts([...history, question(notice.text)]).eligible, true);
+check("handoff trigger counts as the second user message, warmups do not", () => {
+  const trigger = { ...question("handoff trigger"), metadata: { source: "pirten-handoff-trigger" } };
+  const warmup = { ...question("read-only warmup"), metadata: { source: "pirten-handoff-warmup" } };
+  const history = [question("task"), ...replies(15), trigger, warmup];
+  assert.deepEqual(conversationCounts(history), { assistants: 15, questions: 2, eligible: true });
 });
 
 check("automatic prompts, errors, empty messages and extra parallel tools cannot inflate counts", () => {
@@ -192,7 +198,7 @@ check("automatic prompts, errors, empty messages and extra parallel tools cannot
       { type: "tool", state: { status: "completed" } }, { type: "tool", state: { status: "completed" } },
     ] }, { type: "assistant", content: [] }, question("rejected"), { ...reply, error: { message: "failed" } },
       { ...reply, finish: "error" }, { type: "assistant", time: { created: 1 }, content: reply.content }];
-  assert.deepEqual(conversationCounts(history), { assistants: 3, questions: 3, eligible: false });
+  assert.deepEqual(conversationCounts(history), { assistants: 3, questions: 4, eligible: false });
 });
 
 const promptDirectory = await mkdtemp(path.join(tmpdir(), "pirten-handoff-prompt-"));
@@ -216,15 +222,106 @@ try {
     storage: { get: () => undefined },
     event: { async *subscribe({ signal }) { await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true })); } },
   });
-  await promptHook({ sessionID: "prompt-session", prompt: { text: "plugin status" }, metadata: { source: "pirten-handoff" } });
-  assert.equal(promptUpdates.length, 0, "plugin notices must not increase the title question count");
-  await promptHook({ sessionID: "prompt-session", prompt: { text: "继续" } });
+  await promptHook({ sessionID: "prompt-session", prompt: { text: HANDOFF_PROMPT } });
   assert.equal(promptUpdates.at(-1)?.title, "[助手 1/15 · 提问 2/2 · 用量未知] prompt");
+  promptMessages.push(question(HANDOFF_PROMPT));
+  await promptHook({ sessionID: "prompt-session", prompt: { text: "plugin status" }, metadata: { source: "pirten-handoff" } });
+  assert.equal(promptUpdates.at(-1)?.title, "[助手 1/15 · 提问 2/2 · 用量未知] prompt", "legacy notices remain excluded");
+  await promptHook({ sessionID: "prompt-session", prompt: { text: "继续" } });
+  assert.equal(promptUpdates.at(-1)?.title, "[助手 1/15 · 提问 3/2 · 用量未知] prompt");
   promptDispose();
   console.log(`ok ${++passed} - prompt hook counts continue before assistant reply`);
 } finally {
   await rm(promptDirectory, { recursive: true, force: true });
 }
+
+await checkAsync("priming and warming markers continue until one handoff", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "pirten-handoff-state-"));
+  try {
+    const location = { directory };
+    const model = { providerID: "pirten", id: "test" };
+    const sessionID = "state-machine";
+    const messages = [
+      question("task"),
+      { type: "assistant", model, finish: "stop", tokens: { total: 180_000 }, content: [{ type: "text", text: "ok" }] },
+    ];
+    const storage = new Map();
+    const prompts = [];
+    const interruptions = [];
+    const created = [];
+    let generations = 0;
+    const queue = [];
+    let wake;
+    let finish;
+    const done = new Promise((resolve) => { finish = resolve; });
+    const emit = (event) => {
+      queue.push(event);
+      wake?.();
+      wake = undefined;
+    };
+    const subscribe = async function* ({ signal }) {
+      while (!signal.aborted) {
+        if (queue.length) {
+          yield queue.shift();
+          continue;
+        }
+        await new Promise((resolve) => {
+          wake = resolve;
+          signal.addEventListener("abort", resolve, { once: true });
+        });
+      }
+    };
+    const dispose = await plugin.setup({
+      location,
+      model: { list: () => [] },
+      provider: { get: () => ({ settings: { baseURL: "https://api.pirten.com/v1" } }) },
+      session: {
+        hook() { return { dispose() {} }; },
+        context: ({ sessionID: id }) => id === sessionID ? messages : [],
+        get: ({ sessionID: id }) => ({ location, model, title: id === sessionID ? "state task" : "next" }),
+        interrupt(input) { interruptions.push(input); return { interrupted: true }; },
+        generate: () => { generations += 1; return { text: "# Test summary\n" }; },
+        create: (input) => { created.push(input); return { id: "next" }; },
+        prompt(input) {
+          prompts.push(input);
+          if (input.sessionID !== sessionID) return {};
+          messages.push(
+            { type: "user", text: input.text, metadata: input.metadata },
+            { type: "assistant", model, finish: "stop", tokens: { total: 180_000 }, content: [{ type: "text", text: "ok" }] },
+          );
+          emit({ type: "session.step.ended", location, data: { sessionID } });
+          return {};
+        },
+        update() {},
+      },
+      storage: {
+        get: (key) => storage.get(key),
+        set(key, value) {
+          storage.set(key, value);
+          if (value.status === "done") finish();
+        },
+        remove: (key) => storage.delete(key),
+      },
+      event: { subscribe },
+    });
+    emit({ type: "session.step.ended", location, data: { sessionID } });
+    await Promise.race([
+      done,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("handoff state machine timed out")), 3000)),
+    ]);
+    assert.equal(interruptions.length, 1);
+    assert.equal(created.length, 1);
+    assert.equal(generations, 1);
+    assert.equal(prompts.filter((item) => item.sessionID === sessionID && item.metadata?.source === "pirten-handoff-trigger").length, 1);
+    const warmups = prompts.filter((item) => item.sessionID === sessionID && item.metadata?.source === "pirten-handoff-warmup");
+    assert.equal(warmups.length, 13);
+    assert.notEqual(warmups[0].text, warmups[1].text);
+    assert.equal(prompts.filter((item) => item.sessionID === "next" && item.text === HANDOFF_PROMPT).length, 1);
+    assert.equal(storage.get(`handoff/${sessionID}`).status, "done");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 const directory = await mkdtemp(path.join(tmpdir(), "pirten-handoff-check-"));
 try {

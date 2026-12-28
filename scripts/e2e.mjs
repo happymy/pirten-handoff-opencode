@@ -45,14 +45,14 @@ async function listSessions() {
   const res = await api(`/api/session?directory=${encodeURIComponent(work)}&limit=100`);
   return res.data || [];
 }
-async function waitIdle(sid, timeoutMs = 25000) {
+async function waitIdle(sid, timeoutMs = 25000, minimumAssistants = 0) {
   const t0 = Date.now();
   let msgs = [];
   while (Date.now() - t0 < timeoutMs) {
     await sleep(400);
     msgs = (await api(`/api/session/${sid}/context`)).data || [];
     const last = msgs.at(-1);
-    if (last?.type === "idle") return msgs;
+    if (last?.type === "idle" && msgs.filter((message) => message.type === "assistant").length >= minimumAssistants) return msgs;
     if (last?.type === "compaction" && last.status === "completed" && msgs.at(-1)?.type !== "compaction") return msgs;
   }
   return msgs;
@@ -92,8 +92,10 @@ function lastReply(messages) {
 }
 
 async function followUp(sid, text) {
+  const before = (await api(`/api/session/${sid}/context`)).data || [];
+  const minimumAssistants = before.filter((message) => message.type === "assistant").length + 1;
   await api(`/api/session/${sid}/prompt`, { method: "POST", body: JSON.stringify({ text }) });
-  return waitIdle(sid);
+  return waitIdle(sid, 25000, minimumAssistants);
 }
 
 async function sessionInfo(sid) {
@@ -103,6 +105,9 @@ async function sessionInfo(sid) {
 async function pendingNotices(sid) {
   const { data } = await api(`/api/session/${sid}/inbox`);
   return data.filter((item) => item.type === "user" && item.payload.metadata?.source === "pirten-handoff");
+}
+function messageMetadata(message) {
+  return message?.metadata || message?.payload?.metadata || {};
 }
 
 async function runTriggerMode() {
@@ -125,7 +130,7 @@ async function runTriggerMode() {
     assert(!(await listSessions()).some((s) => s.title === "接棒：recover mock task"), "250K error cannot bypass minima");
     assert((await sessionInfo(sid)).title.startsWith("[待交接"), "deferred status visible without push notifications");
     const notices = await pendingNotices(sid);
-    assert(notices.length === 1 && notices[0].payload.text.includes("[pirten-handoff]"), "one visibly attributed notice queued after rejection");
+    assert(notices.length === 0, "context rejection stores recovery without starting a plugin prompt");
   }
 
   // 1. pirten below threshold: no trigger
@@ -151,10 +156,16 @@ async function runTriggerMode() {
     const { sid } = await createCase({ providerID: "pirten-mock", modelID: "mock-pirten-nolimit", text: "mock warning boundary", title: "budget" });
     assert((await sessionInfo(sid)).title.includes("· 160K]"), "160K usage displayed");
     const msgs = await followUp(sid, "mock safety boundary");
-    assert(lastReply(msgs) === "WARNED", "next request carries short-context warning");
-    const logs = await waitForLog(mark, (l) => l.context?.sessionID === sid && l.message === "handoff_deferred", 5000);
-    assert(logs.some((l) => l.context?.sessionID === sid && l.message === "handoff_deferred" && l.context.handoffSource === "fallback"), "200K uses local recovery without requesting a summary");
-    assert(!(await pendingNotices(sid)).length, "two genuine prompts require no notice");
+    const boundaryReply = msgs.some((message) => message.type === "assistant" && message.content?.some((part) => part.type === "text" && part.text === "WARNED")) ? "WARNED" : undefined;
+    assert(boundaryReply === "WARNED", "next request carries short-context warning", {
+      reply: boundaryReply,
+      assistants: msgs.filter((message) => message.type === "assistant").length,
+      tail: msgs.at(-1)?.type,
+    });
+    const logs = await waitForLog(mark, (l) => l.context?.sessionID === sid && l.message === "handoff_complete", 5000);
+    assert(logs.some((l) => l.context?.sessionID === sid && l.message === "handoff_complete" && l.context.handoffSource === "fallback"), "200K uses local recovery without requesting a summary");
+    assert(logs.some((l) => l.context?.sessionID === sid && l.message === "handoff_session_created"), "200K recovery completes through automatic warmup");
+    assert(!(await pendingNotices(sid)).length, "automatic trigger does not create a legacy notice");
   }
 
   // 2. pirten no declared limit: default 250K triggers handoff
@@ -164,19 +175,11 @@ async function runTriggerMode() {
     const mark = readLog().length;
     const { sid } = await createCase({ providerID: "pirten-mock", modelID: "mock-pirten-nolimit", text: "nolimit case", title: "case pirten nolimit" });
     nolimitSid = sid;
-    const initial = await waitForLog(mark, (l) => l.message === "handoff_deferred" && l.context?.sessionID === sid);
-    assert(initial.some((l) => l.message === "handoff_deferred" && l.context?.sessionID === sid), "180K checkpoint saved without switching an early session");
-    assert(fs.readFileSync(handoffPath, "utf8").includes("MOCK-SUMMARY"), "early checkpoint written");
-    assert((await pendingNotices(sid)).length === 1, "one deferred notice is queued without starting the agent");
-    assert((await sessionInfo(sid)).title.includes("助手 1/15 · 提问 1/2"), "queued notice is not a real question");
-    for (let n = 2; n <= 14; n++) await followUp(sid, `mock question ${n}`);
-    assert((await sessionInfo(sid)).title === "[待交接 · 助手 14/15 · 提问 14/2 · 180K] case pirten nolimit", "14 replies still waiting, visible metrics updated");
-    assert(!(await listSessions()).some((s) => s.title.includes("接棒：case pirten nolimit")), "14 assistant replies cannot open a session");
-    await followUp(sid, "mock question 15");
     const logs = await waitForLog(mark, (l) => l.message === "handoff_complete" && l.context?.sessionID === sid);
     const mine = logs.filter((l) => l.context?.sessionID === sid);
     const triggered = mine.find((l) => l.message === "handoff_triggered");
     const complete = mine.find((l) => l.message === "handoff_complete");
+    assert(fs.readFileSync(handoffPath, "utf8").includes("MOCK-SUMMARY"), "initial checkpoint written");
     assert(mine.filter((l) => l.message === "old_session_interrupted").length === 1, "only the qualified handoff interrupts the original session");
     assert(triggered?.context.reason === "tokens" && triggered.context.tokens === 180000, "absolute token trigger at 180K");
     assert(triggered && triggered.context.limit === 250000 && triggered.context.limitSource === "pirten-default", "limit=250000 source=pirten-default", triggered);
@@ -193,12 +196,11 @@ async function runTriggerMode() {
     const userMsg = newCtx.find((m) => m.type === "user");
     assert(userMsg?.text === HANDOFF_PROMPT || userMsg?.payload?.text === HANDOFF_PROMPT, "new session got fixed HANDOFF prompt", userMsg);
     const oldCtx = (await api(`/api/session/${sid}/context`)).data || [];
-    assert(oldCtx.filter((m) => m.type === "user" && m.metadata?.source === "pirten-handoff").length === 1, "one identifiable notice delivered on later user activity");
+    assert(oldCtx.filter((m) => m.type === "user" && messageMetadata(m).source === "pirten-handoff-trigger").length === 1, "peak trigger is the second counted user message");
+    assert(oldCtx.filter((m) => m.type === "user" && messageMetadata(m).source === "pirten-handoff-warmup").length === 13, "warmups are stored as attributed read-only prompts");
     assert(oldCtx.filter((m) => m.type === "assistant").length === 15, "switches at exactly 15 successful assistant replies");
-    await sleep(1000);
-    await followUp(sid, "after handoff prompt");
-    const followLogs = pluginLogsSince(mark).filter((l) => l.context?.sessionID === sid && l.message === "handoff_session_created");
-    assert(followLogs.length === 1, "handoff triggers only once per session", followLogs.length);
+    const createdSessions = (await listSessions()).filter((s) => s.title.endsWith("接棒：case pirten nolimit"));
+    assert(createdSessions.length === 1, "only one handoff session is created", createdSessions.map((s) => s.id));
   }
 
   // 3. pirten input > context: cap at context
@@ -206,7 +208,7 @@ async function runTriggerMode() {
     console.log("case pirten inverse (input>context)");
     const mark = readLog().length;
     const { sid } = await createCase({ providerID: "pirten-mock", modelID: "mock-pirten-inverse", text: "inverse case", title: "case pirten inverse" });
-    const logs = await waitForLog(mark, (l) => l.message === "handoff_deferred" && l.context?.sessionID === sid);
+    const logs = await waitForLog(mark, (l) => l.message === "handoff_complete" && l.context?.sessionID === sid);
     const triggered = logs.find((l) => l.message === "handoff_triggered" && l.context?.sessionID === sid);
     assert(triggered && triggered.context.limit === 1000 && triggered.context.limitSource === "context" && triggered.context.ratio === 0.855, "limit capped to context=1000", triggered);
   }
@@ -216,13 +218,13 @@ async function runTriggerMode() {
     console.log("case pirten tool (safe handoff)");
     const mark = readLog().length;
     const { sid } = await createCase({ providerID: "pirten-mock", modelID: "mock-pirten-tool", text: "run a tool", title: "case pirten tool" });
-    const logs = await waitForLog(mark, (l) => l.message === "handoff_deferred" && l.context?.sessionID === sid);
+    const logs = await waitForLog(mark, (l) => l.message === "handoff_complete" && l.context?.sessionID === sid, 180000);
     const mine = logs.filter((l) => l.context?.sessionID === sid);
     const { data } = await api(`/api/session/${sid}/context`);
     const tool = data.find((m) => m.type === "assistant")?.content.find((p) => p.type === "tool");
     assert(tool?.state.status === "completed", "active tool completed before handoff", tool?.state.status);
-    assert(lastReply(data) === "MOCK-OK rules=1", "unqualified session continues through the model reply after its tool");
-    assert(mine.some((l) => l.message === "handoff_deferred"), "tool completion does not bypass minima", mine.map((l) => l.message));
+    assert(data.some((message) => message.type === "assistant" && message.content?.some((part) => part.type === "text" && part.text === "MOCK-OK rules=1")), "unqualified session continues through the model reply after its tool");
+    assert(mine.some((l) => l.message === "handoff_complete"), "tool completion leads to the automatic handoff", mine.map((l) => l.message));
   }
 
   // A failed write must not send a continuation prompt for a stale file.
@@ -237,11 +239,11 @@ async function runTriggerMode() {
     assert(mine.some((l) => l.message === "handoff_write_failed"), "write failure detected");
     const blockedTitle = (await sessionInfo(sid)).title;
     assert(blockedTitle.includes("case blocked") && !blockedTitle.startsWith("[已交接]"), "failed handoff keeps task title without marking handoff", blockedTitle);
-    assert(!(await listSessions()).some((s) => s.title === "接棒：case blocked"), "no continuation before a successful write");
+    assert(!(await listSessions()).some((s) => s.title.endsWith("接棒：case blocked")), "no continuation before a successful write");
     fs.rmdirSync(handoffPath);
     await followUp(sid, "retry write");
-    const retry = await waitForLog(mark, (l) => l.message === "handoff_deferred" && l.context?.sessionID === sid);
-    assert(retry.some((l) => l.message === "handoff_deferred" && l.context?.sessionID === sid), "checkpoint retries after write failure");
+    const retry = await waitForLog(mark, (l) => l.message === "handoff_complete" && l.context?.sessionID === sid);
+    assert(retry.some((l) => l.message === "handoff_complete" && l.context?.sessionID === sid), "checkpoint retries after write failure");
   }
 
   // 5. other provider low: no trigger
