@@ -219,7 +219,7 @@ function conversationCounts(messages) {
 
 function taskTitle(title) {
   const task = title?.replace(/^\[(?:(?:待交接|交接中) · )?助手 \d+\/\d+ · 提问 \d+\/2 · [^\]]+\] /, "");
-  return task?.trim() ? task : "未命名会话";
+  return task?.trim() ? task.replace(/^(?:接棒：){2,}/, "接棒：") : "未命名会话";
 }
 
 function progressTitle(title, { assistants, questions }, tokens, status) {
@@ -676,10 +676,11 @@ export function createPlugin(ctx) {
         }
 
         highUsage.delete(sessionID);
+        const baseTitle = oldTitle.replace(/^\[已交接\]\s*/, "");
         let newSessionID;
         try {
           const created = await context.session.create({
-            title: `接棒：${String(oldTitle).replace(/^\[已交接\]\s*/, "")}`.slice(0, 120),
+            title: `接棒：${baseTitle.replace(/^接棒：/, "")}`.slice(0, 120),
             model: {
               id: model.id,
               providerID: model.providerID,
@@ -704,7 +705,6 @@ export function createPlugin(ctx) {
         const bodyParts = ["HANDOFF.md 已写入项目根目录", "已新建接棒会话并发送固定句"];
         if (source === "fallback") bodyParts.push("使用本地恢复记录，需核对进度");
         if (totalTokens) bodyParts.push(`上下文 ${Math.round(ratio * 100)}%`);
-        const baseTitle = String(oldTitle).replace(/^\[已交接\]\s*/, "");
         try {
           await context.session.update({ sessionID, title: `[已交接] ${baseTitle}`.slice(0, 120) });
           log("INFO", "old_session_marked", { sessionID });

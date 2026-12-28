@@ -645,4 +645,13 @@ await checkAsync("late completed work refreshes a 180K handoff even after usage 
   assert.equal(await readFile(s.file, "utf8"), "# Latest\n");
 }));
 
+await checkAsync("successive handoffs keep a single continuation prefix", () => withHandoff(async (s) => {
+  s.title = "[助手 78/100 · 提问 1/2 · 179K] 接棒：接棒：fixture";
+  const done = s.wait("done");
+  s.emit();
+  await done;
+  assert.equal(s.title, "[已交接] 接棒：fixture");
+  assert.deepEqual(s.calls, ["interrupt", "generate", "接棒：fixture", "prompt"]);
+}));
+
 console.log(`\n${passed} checks passed`);
