@@ -1,6 +1,9 @@
 // Unit self-check for the pure helpers exported by ../index.js (no test framework).
 import assert from "node:assert/strict";
-import { __test, DEFAULTS, PIRTEN_DEFAULT_LIMIT, HANDOFF_PROMPT } from "../index.js";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import plugin, { __test, DEFAULTS, PIRTEN_DEFAULT_LIMIT, HANDOFF_PROMPT } from "../index.js";
 
 const {
   normalizeOptions,
@@ -8,6 +11,9 @@ const {
   isPirtenProvider,
   contextTokens,
   latestContextFill,
+  handoffReason,
+  conversationCounts,
+  isContextLimitError,
   hasDeclaredLimit,
   resolveLimit,
   stripCodeFence,
@@ -109,6 +115,34 @@ check("stripCodeFence unwraps fences and keeps plain text", () => {
   assert.equal(stripCodeFence(""), "");
 });
 
+check("pirten checks turns independently of usage, including parallel tools", () => {
+  assert.equal(typeof handoffReason, "function");
+  const messages = [{ type: "user", text: "test" }, { type: "idle" }];
+  for (let n = 0; n < 25; n++) {
+    messages.push({ type: "assistant", content: [
+      { type: "tool", state: { status: "completed" } },
+      { type: "text", text: "test" },
+      { type: "tool", state: { status: "error" } },
+    ] });
+  }
+  messages.push({ type: "assistant", content: [] }, { type: "assistant", content: [] });
+  assert.equal(handoffReason(messages, 179_999, 0.72, 0.8), undefined);
+  assert.equal(handoffReason(messages, 180_000, 0.72, 0.8), "tokens");
+  assert.equal(handoffReason(messages, 8_000, 0.8, 0.8), "ratio");
+  messages.push({ type: "assistant", content: [] });
+  assert.equal(handoffReason(messages, 0, 0, 0.8), "turns");
+  assert.equal(handoffReason([...messages, { type: "idle" }], 0, 0, 0.8), "turns");
+});
+
+check("only context errors should force early handoff", () => {
+  assert.equal(typeof isContextLimitError, "function");
+  assert.ok(isContextLimitError({ message: "This session is approaching the context limit of 250K. Start a new session to continue." }));
+  assert.ok(isContextLimitError({ message: "HTTP 400", response: { body: '{"code":"context_length_exceeded"}' } }));
+  assert.equal(isContextLimitError({ message: "Rate limit exceeded" }), false);
+  assert.equal(isContextLimitError({ message: "Invalid request", status: 400 }), false);
+  assert.equal(isContextLimitError(undefined), false);
+});
+
 check("fallbackHandoff includes template headings and fixed prompt", () => {
   const text = fallbackHandoff({ sessionID: "ses_x", title: "t", providerID: "pirten", modelID: "m", totalTokens: 210000, limit: 250000, ratio: 0.84 });
   for (const heading of ["## 任务目标与验收口径", "## 已完成改动", "## 已验证状态", "## 下一步立刻执行", "## 关键约束与已排雷事项"]) {
@@ -117,4 +151,123 @@ check("fallbackHandoff includes template headings and fixed prompt", () => {
   assert.ok(text.includes(HANDOFF_PROMPT));
 });
 
-console.log(`\n${passed} unit checks passed`);
+check("local recovery summarizes progress without raw conversation or tool input", () => {
+  const text = fallbackHandoff({ sessionID: "ses_x", title: "Example task", reason: "context_limit", messages: [
+    { type: "user", text: "PRIVATE-INPUT" },
+    { type: "assistant", snapshot: { files: ["src/main.js"] }, content: [
+      { type: "tool", state: { status: "completed", input: { command: "PRIVATE-COMMAND" } } },
+    ] },
+  ] });
+  assert.ok(text.includes("Example task") && text.includes("src/main.js"));
+  assert.ok(!text.includes("PRIVATE-") && !text.includes("0.0%"));
+});
+
+const question = (text) => ({ type: "user", text });
+const reply = { type: "assistant", finish: "stop", content: [{ type: "text", text: "ok" }] };
+const replies = (n) => Array(n).fill(reply);
+
+check("14/2 and 15/1 wait; exactly 15/2 qualifies", () => {
+  const history = [question("one"), reply, question("two"), ...replies(14)];
+  assert.deepEqual(conversationCounts([question("one"), ...replies(15)]), { assistants: 15, questions: 1, eligible: false });
+  assert.deepEqual(conversationCounts(history.slice(0, -1)), { assistants: 14, questions: 2, eligible: false });
+  assert.deepEqual(conversationCounts(history), { assistants: 15, questions: 2, eligible: true });
+});
+
+check("user prompts count when sent, including continue and consecutive messages", () => {
+  const history = [question("one"), reply, question("继续"), question("补充")];
+  assert.deepEqual(conversationCounts(history), { assistants: 1, questions: 3, eligible: false });
+  assert.deepEqual(conversationCounts([question(HANDOFF_PROMPT), question("短消息")]), { assistants: 0, questions: 1, eligible: false });
+});
+
+check("automatic prompts, errors, empty messages and extra parallel tools cannot inflate counts", () => {
+  const history = [question(` ${HANDOFF_PROMPT} `), reply, question(" "), reply, { type: "synthetic" },
+    question("task"), question("clarification"), { type: "assistant", finish: "tool-calls", content: [
+      { type: "tool", state: { status: "completed" } }, { type: "tool", state: { status: "completed" } },
+    ] }, { type: "assistant", content: [] }, question("rejected"), { ...reply, error: { message: "failed" } },
+      { ...reply, finish: "error" }, { type: "assistant", time: { created: 1 }, content: reply.content }];
+  assert.deepEqual(conversationCounts(history), { assistants: 3, questions: 3, eligible: false });
+});
+
+const promptDirectory = await mkdtemp(path.join(tmpdir(), "pirten-handoff-prompt-"));
+try {
+  const promptMessages = [
+    question("first"),
+    { type: "assistant", model: { providerID: "pirten", id: "test" }, finish: "stop", content: [{ type: "text", text: "ok" }] },
+  ];
+  const promptUpdates = [];
+  let promptHook;
+  const promptDispose = await plugin.setup({
+    location: { directory: promptDirectory },
+    model: { list: () => [] },
+    provider: { get: () => ({ settings: { baseURL: "https://api.pirten.com/v1" } }) },
+    session: {
+      hook(name, callback) { if (name === "prompt") promptHook = callback; return { dispose() {} }; },
+      context: () => promptMessages,
+      get: () => ({ location: { directory: promptDirectory }, model: { providerID: "pirten", id: "test" }, title: "prompt" }),
+      update: (input) => promptUpdates.push(input),
+    },
+    storage: { get: () => undefined },
+    event: { async *subscribe({ signal }) { await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true })); } },
+  });
+  await promptHook({ sessionID: "prompt-session", prompt: { text: "继续" } });
+  assert.equal(promptUpdates.at(-1)?.title, "[助手 1/15 · 提问 2/2 · 用量未知] prompt");
+  promptDispose();
+  console.log(`ok ${++passed} - prompt hook counts continue before assistant reply`);
+} finally {
+  await rm(promptDirectory, { recursive: true, force: true });
+}
+
+const directory = await mkdtemp(path.join(tmpdir(), "pirten-handoff-check-"));
+try {
+  const location = { directory };
+  const model = { providerID: "pirten", id: "test" };
+  const sessionID = "fixture";
+  const messages = Array.from({ length: 39 }, () => ({ type: "assistant", model, finish: "tool-calls", content: [{ type: "tool", state: { status: "completed" } }] }));
+  messages.splice(2, 0, question("three"));
+  messages.splice(1, 0, question("two"));
+  messages.unshift(question("one"));
+  const prompts = [];
+  const storage = new Map();
+  let hook;
+  let finish;
+  const done = new Promise((resolve) => { finish = resolve; });
+  const dispose = await plugin.setup({
+    location,
+    options: { excludedProviderIDs: ["ignored"] },
+    model: { list: () => [] },
+    provider: { get: () => ({ settings: { baseURL: "https://api.pirten.com/v1" } }) },
+    session: {
+      hook(name, callback) { if (name === "context") hook = callback; return { dispose() {} }; },
+      context: () => messages,
+      get: () => ({ location, model, title: "fixture" }),
+      interrupt: () => ({ interrupted: true }),
+      generate: () => ({ text: "# Test summary" }),
+      create: () => ({ id: "next" }),
+      prompt: (input) => prompts.push(input),
+      update() {},
+    },
+    storage: {
+      get: (key) => storage.get(key),
+      set(key, value) { storage.set(key, value); if (value.status === "done") finish(); },
+    },
+    event: { async *subscribe() {
+      yield { type: "session.step.ended", location, data: { sessionID } };
+      yield { type: "session.step.ended", location, data: { sessionID } };
+    } },
+  });
+  const system = [];
+  await hook({ model: { providerID: "ignored" }, system });
+  assert.equal(system.length, 0);
+  await hook({ model: { providerID: "alias" }, system });
+  await hook({ model, system });
+  assert.equal(system.length, 1);
+  assert.ok(system[0].text.includes("session-handoff"));
+  await done;
+  await dispose();
+  assert.deepEqual(prompts, [{ sessionID: "next", text: HANDOFF_PROMPT }]);
+  assert.equal(await readFile(path.join(directory, "HANDOFF.md"), "utf8"), "# Test summary\n");
+  console.log(`ok ${++passed} - 78 turns without usage, duplicate events, alias and exclusions`);
+} finally {
+  await rm(directory, { recursive: true, force: true });
+}
+console.log(`\n${passed} checks passed`);

@@ -1,30 +1,42 @@
 # pirten-handoff
 
-OpenCode V2 全局插件：会话上下文用量达到阈值时，pirten 自动交接，其他 provider 触发一次手动压缩。
+OpenCode V2 全局插件：Pirten 从首轮自动加载 `session-handoff`，在接近会话上限时自动交接。其他 provider 沿用原有的比例压缩逻辑。
 
-- **pirten**：生成 `HANDOFF.md` → 中止旧会话 → 新建 `接棒：<原标题>` 并发送固定句 → 旧会话改名为 `[已交接] <原标题>`；每个会话只触发一次。
+- **Pirten**：助手回复和工具调用合计 **78 次**、上下文 **180,000 tokens**、模型上限的 **80%**（可调）任一先达到，就等进行中的工具结束，停止当前执行并写入 `HANDOFF.md`。另有 **助手回复 ≥15 且已发送的非空提问 ≥2** 的开新会话条件。只有两个条件都满足且已触发交接，才用原模型、变体、Agent 和目录新建 `接棒：<原标题>` 并发送固定句。发送成功后将旧会话改名为 `[已交接] <原标题>`。
+- **服务端已拒绝请求**：能从 OpenCode 事件识别 `This session is approaching the context limit of 250K` 等错误时，即使没有返回用量也触发。直接用本地记录恢复，避免把同一份超长上下文再发给模型。普通限流和一般 400 错误不触发此分支。
 - **非 pirten**：入队一次 `session.compact`；`compaction.ended` 或 `compaction.failed` 后清除 pending 标记，可再次触发。
 
 固定句：`请阅读项目根目录的 HANDOFF.md，核对当前代码与进度后继续未完成任务。`
 
+## 每轮指标与待交接
+
+用户发送非空消息时立即更新提问计数；每个 Pirten 模型步骤结束后更新助手计数和上下文用量，例如 `[助手 12/15 · 提问 2/2 · 132K] 修复插件`。最后一项是最近一次上下文用量，K 按千折算。只替换插件前缀，不往聊天里插消息。
+
+- **助手**：一条成功结束且含非空文本或已完成工具调用的 assistant 消息计一次；同一条中的多个工具不额外计入 15 次。失败、被过滤或未完成的消息不计。
+- **提问**：每条非空 user 文本在发送时计一轮，因此用户手动发送的“继续”也会立即计入；连续发送的多条消息分别计数。自动接棒固定句、空文本及 synthetic 消息不计。两项均为当前会话历史的本地估算，无法核验 Pirten 的后台评分。
+- **待交接**：若先到安全阈值，标题前缀变成 `[待交接 · 助手 … · 提问 … · …]`。保存一次交接单，暂停自动接棒，不发消息凑轮次。后续如有真实交互达到门槛，重新检查并交接。若服务端已拒绝当前上下文，请勿在旧会话反复重试；文件可供手动恢复。
+- **上下文预算**：160K 起在后续模型请求中提醒减少长输出；180K 开始交接；达到 200K 或被服务端拒绝时只生成本地恢复记录，不再向旧会话请求摘要。以上保护不依赖模型主动加载技能。
+
 ## 文件
 
 - `index.js`：插件实现（`id: "pirten-handoff"`，默认导出 `{ id, setup(ctx) }`），无第三方依赖。
-- `scripts/`：纯函数自检、本地 mock、隔离测试环境启停与端到端回归脚本。
+- `scripts/`：函数及插件自检、本地 mock、隔离测试环境启停与端到端回归脚本。
 - `CHANGELOG.md`：变更记录。
 
-## 全局配置
+## 自动加载与隐私
 
-`C:\Users\GAME\.config\opencode\opencode.json` 中：
+已启用本地插件且已关闭自动压缩的用户无需改配置。更新插件或技能后，可用 OpenCode 的 `/reload` 重新加载。插件不读取或修改 OpenCode 配置文件，不访问配置 API。它只使用宿主传入的插件选项和运行时信息；ID 直接匹配时不会查询 provider，别名匹配仅查询当前 provider 的 `settings.baseURL`。
+
+首次匹配时从当前用户的 `~/.agents/skills/session-handoff/SKILL.md` 读取正文并缓存，使用 `session.hook("context")` 注入每一次主模型请求，并使用 `session.hook("prompt")` 在用户发送时更新提问计数，包括工具续跑和接棒会话。不会改写用户输入、会话历史或额外发起技能调用。技能文件缺失、为空或路径被重定向时，记录 `handoff_skill_unavailable` 并注入精简规则；阈值仍由插件执行。技能正文会发给匹配的模型，请勿在其中放入凭据。
+
+首次安装示例（将路径替换为插件目录）：
 
 ```json
 {
   "compaction": { "auto": false },
   "plugins": [
-    "@dietrichgebert/ponytail",
-    "opencode-token-tracker",
     {
-      "package": "C:\\Users\\GAME\\Documents\\GitHub\\pirten-handoff",
+      "package": "/path/to/pirten-handoff",
       "options": {
         "enabled": true,
         "threshold": 0.8,
@@ -51,14 +63,15 @@ OpenCode V2 全局插件：会话上下文用量达到阈值时，pirten 自动�
 
 ## 判定口径
 
-- **用量**：`session.step.ended` / `session.step.failed` 后读取 `session.context`。从末尾向前找：遇到 `compaction`（`completed` 且无 error）视为已压缩不触发；否则取最近 assistant 消息的 `tokens.total`（> 0），没有则 `input + output + reasoning + cache.read + cache.write`。
+- **78 次安全阈值**：从 `session.context` 重新计数，每个 `assistant` 算一次，`content` 中每个 `tool` 另算一次。并行工具分别计算，文本片段、用户消息和重复事件不加次数。与标题里的 15 次回复分开计数。
+- **用量**：取最近已结束的 assistant 消息的 `tokens.total`（> 0），没有则 `input + output + reasoning + cache.read + cache.write`，不跨步骤累加。遇到已完成的压缩记录不再向前查找。
 - **上限**：`min(limit.input ?? ∞, limit.context ?? ∞)`，`limitSource` 为较小者（`input` 或 `context`）。未声明 limit 时 pirten 用 `250000`（`pirten-default`），非 pirten 跳过并记录 `skip_no_limit` 日志。
 - **未声明判定**：OpenCode 2.6.7 会给无 limit 的模型自动填充 `{ context: 200000, output: 32000 }`（无 input）。运行时 limit 与该填充完全一致时视为未声明。
-- **防重复**：`ctx.storage` 持久标记 `handoff/<sessionID>`（只触发一次）与 `compact/<sessionID>`（pending，压缩结束或失败后清除）；另有内存 `busy` 集合防并发重入。仅在 `event.location.directory === ctx.location.directory` 的事件上触发。
+- **防重复**：`ctx.storage` 持久标记 `handoff/<sessionID>` 与 `compact/<sessionID>`。并发检查合并，接棒提示的第一次应答不会再触发接棒，以免递归创建会话。仅处理当前目录事件。日志的 `handoff_triggered.reason` 为 `turns`、`tokens`、`ratio` 或 `context_limit`。
 
 ## 重测步骤（不触碰真实 pirten）
 
-测试脚本只启动 `127.0.0.1` 上的本地 OpenAI 兼容 mock（`mock-key`），并通过临时 `OPENCODE_CONFIG` 与独立 `XDG_*` 目录隔离会话、存储和日志，不加载真实 provider 配置，不会向真实 pirten 发任何请求。默认测试根目录为 `%TEMP%\opencode\pirten-handoff-test`，测完 `--clean` 删除。
+测试使用 `127.0.0.1` 上的 OpenAI 兼容 mock。启动器仅继承必要系统环境变量，使用临时主目录、独立 `XDG_*`、模拟技能和 `OPENCODE_CONFIG_CONTENT` 内存参数，关闭项目配置发现。默认测试根目录为 `%TEMP%\opencode\pirten-handoff-test`，测完 `--clean` 删除。
 
 ```powershell
 # 1) 单元自检
@@ -76,9 +89,10 @@ node scripts/stop-test.mjs --clean
 ```
 
 - 端口/目录可改：`start-test.mjs --server-port 65333 --mock-a 65332 --mock-b 65334 --test-root <dir>`；`e2e.mjs` 读取 `PIRTE_TEST_PORT`、`PIRTE_TEST_ROOT`。
-- `e2e.mjs trigger` 断言：low 不触发；pirten nolimit 走 250000/pirten-default 触发并写 `HANDOFF.md`、新建 `接棒：` 会话、旧会话 `[已交接]`、固定句已发送、旧会话不续跑、只触发一次；input>context 取 context；运行中工具调用的会话 `interrupt` 返回 true 且 outcome=interrupted；other low 不触发；other nolimit 记 `skip_no_limit`；other high 触发一次压缩、`compaction.ended` 后重置、可再次触发。
+- `check.mjs` 覆盖 14/2、15/1、15/2 门槛，发送时提问计数、连续消息、固定接棒句排除，77/78 次、179999/180000 tokens 临界值，无用量交接、重复事件、别名与排除、恢复记录等。
+- `e2e.mjs trigger` 验证首次和后续请求只注入一次规则，低用量不触发、180K 和提前达到比例时自动接棒、模拟 250K 拒绝时本地恢复、工具结束后交接、写入失败不接棒且可重试，以及非 Pirten 原有行为。
 - `e2e.mjs default` 断言：`plugin_loaded` 的 options 为默认值；`pirten-mock` 不触发交接（按普通 provider 走压缩），不新建会话、不改标题。
-- 脚本会覆盖 `<TestRoot>` 下的测试配置与日志；不要指向真实用户配置目录。
+- 脚本会覆盖 `<TestRoot>` 下的模拟技能与日志，清理时移除整个目录；仅使用专用临时目录。
 
 ## 通知与可见性
 
@@ -90,10 +104,10 @@ node scripts/stop-test.mjs --clean
 ## 已知限制
 
 - 「未声明 limit」用 OpenCode 2.6.7 默认填充特征判定；若模型显式声明完全相同的 `{ context: 200000, output: 32000 }`（无 input），会被当作未声明。
-- 配置中 `pirten.models` 为空、模型靠 discovery 动态获取，实际默认走 250K 上限，除非运行时模型带非默认 limit。
-- 触发点只在 `session.step.ended` / `session.step.failed`，单个长时间 step 不会中途触发。
-- `HANDOFF.md` 写入 `session.location.directory`（缺失回退 `ctx.location.directory`）；模型生成失败写兜底模板并记 `handoff_generate_fallback`。
-- 日志为 server stdout/stderr 的 JSON 行（`service: "pirten-handoff"`），错误经 `safeError` 脱敏，不输出 Key/Token。
+- 计量依据是已返回的用量。单次超长输入或工具输出仍可能跨过预留空间；客户端未将错误传给服务端插件时，插件无法获知该次失败。
+- `HANDOFF.md` 在会话目录（缺失时回退插件目录所在的工作位置）通过临时文件替换。写入失败时不会创建接棒会话，下一次命中可重试。新会话已创建但提示发送失败时，需手动向该会话发送固定句，防止重复创建。
+- 上下文被拒绝或摘要生成失败时，恢复记录仅含任务标题、会话与模型信息、可用的文件快照路径和工具统计等，不复制原始对话和命令。需核对目标、代码与测试结论。常见凭据格式会被过滤，仍应避免在标题和对话里放敏感信息。
+- 日志为服务端 stdout/stderr 的 JSON 行（`service: "pirten-handoff"`），不输出 provider URL、会话标题或原始异常正文。
 
 ## 许可
 

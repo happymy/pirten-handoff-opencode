@@ -1,9 +1,17 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
 
 export const SERVICE = "pirten-handoff";
 export const HANDOFF_PROMPT = "请阅读项目根目录的 HANDOFF.md，核对当前代码与进度后继续未完成任务。";
 export const PIRTEN_DEFAULT_LIMIT = 250_000;
+const TURN_LIMIT = 78;
+const MIN_ASSISTANTS = 15;
+const MIN_QUESTIONS = 2;
+const WARN_TOKENS = 160_000;
+const TOKEN_LIMIT = 180_000;
+const LOCAL_ONLY_TOKENS = 200_000;
+const SKILL_MARKER = "[pirten-handoff:session-handoff]";
 export const DEFAULTS = {
   enabled: true,
   threshold: 0.8,
@@ -22,8 +30,28 @@ const HANDOFF_GENERATION_PROMPT = [
   "## 下一步立刻执行",
   "## 关键约束与已排雷事项",
   "如实记录当前进度、测试结果、未完成事项和下一步命令或文件路径；不确定的内容标注“未验证”。",
-  "严禁写入任何 API Key、Token、密码、私钥或其他敏感信息。",
+  "输出前复查并删除 API Key、Token、密码、私钥、个人隐私和保密代码，不要复制原始日志。",
 ].join("\n");
+
+async function loadInstructions() {
+  const file = path.join(homedir(), ".agents", "skills", "session-handoff", "SKILL.md");
+  let rules;
+  try {
+    const resolved = await realpath(file);
+    if (path.relative(file, resolved)) throw new Error("unexpected skill path");
+    rules = (await readFile(resolved, "utf8")).trim().replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "").trim();
+    if (!rules) throw new Error("empty skill");
+  } catch {
+    log("WARN", "handoff_skill_unavailable");
+    rules = "在同一会话完成开发和验证，不重复派发任务，不压缩上下文或换用其他站点模型。保护凭据、隐私与私有代码。收到接棒提示后先读 HANDOFF.md，核对进度再继续。";
+  }
+  return [
+    SKILL_MARKER, "当前 Pirten 会话强制遵守 session-handoff，规则已注入，无需重复调用技能。",
+    rules,
+    `插件在助手回复和工具调用合计达到 ${TURN_LIMIT} 次、上下文达到 ${TOKEN_LIMIT} tokens 或更早达到比例阈值时等待当前工具结束并保存 HANDOFF.md。仅当助手回复至少 ${MIN_ASSISTANTS} 次且已发送的非空提问至少 ${MIN_QUESTIONS} 轮时，插件才会自动新建接棒会话。未达标时停止扩展任务，不得凑轮次、重复写入或自行新建会话。`,
+    "禁止读取 OpenCode 配置文件。",
+  ].join("\n\n");
+}
 
 function log(level, message, context) {
   const entry = {
@@ -38,12 +66,21 @@ function log(level, message, context) {
   else console.log(line);
 }
 
-function safeError(error) {
-  const message = typeof error === "string" ? error : error?.message || String(error);
-  return message
+function redact(text) {
+  return text
+    .replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/gi, "[REDACTED]")
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+/gi, "$1[REDACTED]")
     .replace(/\b(sk|pk)-[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]")
-    .slice(0, 300);
+    .replace(/((?:api[_-]?key|password|secret|token)["']?\s*[:=]\s*)[^\r\n]+/gi, "$1[REDACTED]");
+}
+
+function safeError(error) {
+  return error?.name === "Error" && /^E[A-Z_]+$/.test(error.code) ? error.code : "operation failed";
+}
+
+function isContextLimitError(error) {
+  const pattern = /approaching the context limit|context_length_exceeded|model_context_window_exceeded|context[-_]overflow|maximum context length (?:is|exceeded)|exceeds? (?:the )?(?:model['’]s )?context window/i;
+  return pattern.test(error?.message) || pattern.test(error?.type) || pattern.test(error?.response?.body);
 }
 
 function normalizeOptions(raw) {
@@ -107,7 +144,7 @@ function contextTokens(tokens) {
   return (tokens.input ?? 0) + (tokens.output ?? 0) + (tokens.reasoning ?? 0) + cacheRead + cacheWrite;
 }
 
-/** Mirrors OpenChamber's findLatestContextFill for OpenCode V2 message shapes. */
+/** A rejected request can have a model and an error but no usage. */
 function latestContextFill(messages) {
   if (!Array.isArray(messages)) return null;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -118,9 +155,51 @@ function latestContextFill(messages) {
     }
     if (message?.type !== "assistant") continue;
     const total = contextTokens(message.tokens);
-    if (total > 0) return { state: "measured", index, totalTokens: total, message };
+    if (!total && message.time && !message.time.completed && !message.error) continue;
+    return { state: "measured", index, totalTokens: total, message };
   }
   return null;
+}
+
+function handoffReason(messages, totalTokens, ratio, threshold) {
+  if (totalTokens >= TOKEN_LIMIT) return "tokens";
+  if (ratio >= threshold) return "ratio";
+  let turns = 0;
+  for (const message of messages) {
+    if (message?.type !== "assistant") continue;
+    turns += 1;
+    for (const part of message.content ?? []) {
+      if (part.type === "tool") turns += 1;
+    }
+    if (turns >= TURN_LIMIT) return "turns";
+  }
+}
+
+function conversationCounts(messages) {
+  let assistants = 0;
+  let questions = 0;
+  for (const message of messages) {
+    if (message.type === "user") {
+      const text = message.text?.trim();
+      if (text && text !== HANDOFF_PROMPT) questions++;
+      continue;
+    }
+    if (message.type !== "assistant" || message.error || message.finish === "error" ||
+        message.finish === "content-filter" || (!message.finish && !message.time?.completed)) continue;
+    if (!message.content?.some((part) => (part.type === "text" && part.text?.trim()) ||
+        (part.type === "tool" && part.state?.status === "completed"))) continue;
+    assistants++;
+  }
+  return { assistants, questions, eligible: assistants >= MIN_ASSISTANTS && questions >= MIN_QUESTIONS };
+}
+
+function taskTitle(title) {
+  return title.replace(/^\[(?:待交接 · )?助手 \d+\/15 · 提问 \d+\/2 · [^\]]+\] /, "");
+}
+
+function progressTitle(title, { assistants, questions }, tokens, deferred) {
+  const usage = tokens >= 1000 ? `${Math.floor(tokens / 1000)}K` : tokens || "用量未知";
+  return `[${deferred ? "待交接 · " : ""}助手 ${assistants}/${MIN_ASSISTANTS} · 提问 ${questions}/${MIN_QUESTIONS} · ${usage}] ${taskTitle(title)}`;
 }
 
 /**
@@ -166,36 +245,51 @@ function stripCodeFence(text) {
   return body ? `${body}\n` : "";
 }
 
-function fallbackHandoff({ sessionID, title, providerID, modelID, totalTokens, limit, ratio }) {
+function fallbackHandoff({ sessionID, title, providerID, modelID, totalTokens, limit, ratio, reason, messages = [] }) {
+  const files = new Set();
+  let completed = 0;
+  let failed = 0;
+  for (const message of messages) {
+    if (message.type !== "assistant") continue;
+    for (const file of message.snapshot?.files ?? []) {
+      if (files.size < 30 && /^[\w./\-\u4e00-\u9fff]+$/.test(file) && !file.startsWith("/")) files.add(file);
+    }
+    for (const part of message.content ?? []) {
+      if (part.type !== "tool") continue;
+      if (part.state?.status === "completed") completed++;
+      if (part.state?.status === "error") failed++;
+    }
+  }
   return [
     "# HANDOFF",
     "",
-    "> 模型生成交接正文失败或返回空内容，本文件为兜底模板，请人工核对并补充。",
+    reason === "context_limit" ? "> 服务端已报告上下文上限，以下为本地恢复记录。" : "> 未能生成模型摘要，以下为本地恢复记录。",
     "",
-    `- 原会话: ${title} (${sessionID})`,
+    `- 原会话: ${sessionID}`,
     `- 模型: ${providerID}/${modelID}`,
-    `- 上下文用量: ${totalTokens} / ${limit} (${(ratio * 100).toFixed(1)}%)`,
+    totalTokens ? `- 上下文用量: ${totalTokens} / ${limit} (${(ratio * 100).toFixed(1)}%)` : "- 上下文用量: 未返回",
     `- 生成时间: ${new Date().toISOString()}`,
     "",
     "## 任务目标与验收口径",
     "",
-    "未自动填写（请查看原会话记录）。",
+    `任务标题：${redact(title || sessionID).replace(/[\r\n]+/g, " ").slice(0, 120)}。具体要求与验收口径待核对。`,
     "",
     "## 已完成改动",
     "",
-    "未自动填写。",
+    files.size ? `原会话快照涉及：${redact([...files].join("、"))}。请核对实际差异。` : "没有可用的文件快照。",
     "",
     "## 已验证状态",
     "",
-    "未自动填写。",
+    `工具完成 ${completed} 次，失败 ${failed} 次。测试结果未验证。`,
     "",
     "## 下一步立刻执行",
     "",
-    HANDOFF_PROMPT,
+    "先核对 git status 和相关差异，再继续未完成任务。缺少关键信息时向用户确认。",
     "",
     "## 关键约束与已排雷事项",
     "",
-    "未自动填写。",
+    "未复制原始对话、命令或工具输出。不要读取 OpenCode 配置文件。",
+    `接棒提示：${HANDOFF_PROMPT}`,
     "",
   ].join("\n");
 }
@@ -216,12 +310,15 @@ export function createPlugin(ctx) {
       const options = normalizeOptions(context.options);
       for (const warning of options.warnings) log("WARN", "option_warning", { warning });
       if (!options.enabled) {
-        log("INFO", "plugin_disabled", { directory: context.location?.directory });
+        log("INFO", "plugin_disabled");
         return;
       }
 
       const directory = context.location?.directory;
       const busy = new Set();
+      const recheck = new Map();
+      const waitingForTools = new Map();
+      const highUsage = new Set();
       const noLimitLogged = new Set();
       const excluded = new Set(options.excludedProviderIDs.map((id) => id.toLowerCase()));
 
@@ -236,24 +333,30 @@ export function createPlugin(ctx) {
         }
       }
 
-      async function getProviderBaseURL(providerID) {
-        try {
-          const result = await context.provider.list();
-          const list = Array.isArray(result?.data) ? result.data : Array.isArray(result) ? result : [];
-          const provider = list.find((item) => item?.id === providerID);
-          if (provider?.settings?.baseURL) return provider.settings.baseURL;
-        } catch (error) {
-          log("WARN", "provider_list_failed", { providerID, error: safeError(error) });
-        }
+      async function pirtenProvider(providerID) {
+        if (isPirtenProvider(providerID, undefined, options)) return true;
+        if (!options.pirtenBaseURLs.length) return false;
         try {
           const result = await context.provider.get({ providerID });
-          const provider = result?.info ?? result?.provider ?? result;
-          return provider?.settings?.baseURL;
-        } catch (error) {
-          log("WARN", "provider_get_failed", { providerID, error: safeError(error) });
+          const provider = result?.info ?? result?.provider ?? result?.data ?? result;
+          return matchesBaseURL(provider?.settings?.baseURL, options.pirtenBaseURLs);
+        } catch {
+          log("WARN", "provider_get_failed", { providerID });
           return undefined;
         }
       }
+
+      let instructions;
+      const skillHook = await context.session.hook("context", async ({ model, system, sessionID }) => {
+        const id = model?.providerID;
+        if (!id || excluded.has(id.toLowerCase()) || !(await pirtenProvider(id))) return;
+        if (system.some((part) => part.text?.startsWith(SKILL_MARKER))) return;
+        instructions ??= loadInstructions();
+        system.push({ type: "text", text: await instructions });
+        if (highUsage.has(sessionID)) {
+          system.push({ type: "text", text: "上下文已达 160K，请停止读取长日志或完整文件，仅按需查找，尽快完成当前操作并收尾。" });
+        }
+      });
 
       async function clearPendingCompaction(sessionID, reason) {
         const key = compactKey(sessionID);
@@ -321,16 +424,43 @@ export function createPlugin(ctx) {
         }
       }
 
-      async function triggerHandoff({ sessionID, model, totalTokens, ratio, limit, message }) {
-        const key = handoffKey(sessionID);
-        let existing;
+      async function showProgress(sessionID, session, counts, tokens, deferred) {
+        if (!session?.title || session.title.startsWith("[已交接] ")) return;
+        const title = progressTitle(session.title, counts, tokens, deferred);
+        if (title === session.title) return;
         try {
-          existing = await context.storage.get(key);
+          await context.session.update({ sessionID, title });
         } catch (error) {
-          log("ERROR", "handoff_marker_read_failed", { sessionID, error: safeError(error) });
+          log("WARN", "progress_title_failed", { sessionID, error: safeError(error) });
+        }
+      }
+
+      const promptHook = await context.session.hook("prompt", async ({ sessionID, prompt }) => {
+        const text = prompt?.text?.trim();
+        if (!sessionID || !text || text === HANDOFF_PROMPT) return;
+        let messages;
+        try {
+          messages = await context.session.context({ sessionID });
+        } catch (error) {
+          log("WARN", "session_context_failed", { sessionID, error: safeError(error) });
           return;
         }
-        if (existing) return;
+        if (!Array.isArray(messages)) return;
+        const sessionInfo = await context.session.get({ sessionID });
+        const model = [...messages].reverse().find((item) => item.type === "assistant" && item.model?.providerID && item.model?.id)?.model ?? sessionInfo?.model;
+        if (!model?.providerID || excluded.has(String(model.providerID).toLowerCase()) || !(await pirtenProvider(model.providerID))) return;
+        let deferred = false;
+        try {
+          deferred = (await context.storage.get(handoffKey(sessionID)))?.status === "deferred";
+        } catch (error) {
+          log("WARN", "handoff_marker_read_failed", { sessionID, error: safeError(error) });
+        }
+        const fill = latestContextFill(messages);
+        await showProgress(sessionID, sessionInfo, conversationCounts([...messages, { type: "user", text }]), fill?.totalTokens ?? 0, deferred);
+      });
+
+      async function triggerHandoff({ sessionID, model, totalTokens, ratio, limit, message, reason, messages, counts, sessionInfo }) {
+        const key = handoffKey(sessionID);
         const startedAt = Date.now();
         try {
           await context.storage.set(key, {
@@ -345,6 +475,8 @@ export function createPlugin(ctx) {
 
         log("INFO", "handoff_triggered", {
           sessionID,
+          reason,
+          ...counts,
           providerID: model.providerID,
           modelID: model.id,
           tokens: totalTokens,
@@ -353,13 +485,7 @@ export function createPlugin(ctx) {
           ratio: Number(ratio.toFixed(4)),
         });
 
-        let sessionInfo;
-        try {
-          sessionInfo = await context.session.get({ sessionID });
-        } catch (error) {
-          log("WARN", "session_get_failed", { sessionID, error: safeError(error) });
-        }
-        const oldTitle = sessionInfo?.title || sessionID;
+        const oldTitle = redact(taskTitle(sessionInfo?.title || sessionID));
         const targetDir = sessionInfo?.location?.directory || directory;
 
         try {
@@ -367,47 +493,65 @@ export function createPlugin(ctx) {
           log("INFO", "old_session_interrupted", { sessionID, interrupted: result?.interrupted === true });
         } catch (error) {
           log("ERROR", "old_session_interrupt_failed", { sessionID, error: safeError(error) });
+          await context.storage.remove(key);
+          return;
         }
 
         let content;
-        let source = "model";
-        try {
-          const generated = await context.session.generate({
-            sessionID,
-            prompt: HANDOFF_GENERATION_PROMPT,
-          });
-          content = stripCodeFence(generated?.text);
-          if (!content) throw new Error("empty handoff text");
-        } catch (error) {
-          source = "fallback";
+        if (reason !== "context_limit" && totalTokens < LOCAL_ONLY_TOKENS) {
+          try {
+            const generated = await context.session.generate({ sessionID, prompt: HANDOFF_GENERATION_PROMPT });
+            content = redact(stripCodeFence(generated?.text));
+          } catch {
+            log("WARN", "handoff_generate_failed", { sessionID });
+          }
+        }
+        const source = content ? "model" : "fallback";
+        if (!content) {
           content = fallbackHandoff({
             sessionID,
             title: oldTitle,
+            reason,
+            messages,
             providerID: model.providerID,
             modelID: model.id,
             totalTokens,
             limit: limit.value,
             ratio,
           });
-          log("WARN", "handoff_generate_fallback", { sessionID, error: safeError(error) });
+          log("WARN", "handoff_generate_fallback", { sessionID, reason });
         }
 
         const handoffPath = path.join(targetDir, "HANDOFF.md");
-        let handoffWritten = false;
+        const tempPath = `${handoffPath}.${startedAt}.tmp`;
         try {
           await mkdir(targetDir, { recursive: true });
-          await writeFile(handoffPath, content.slice(0, 200_000), "utf8");
-          handoffWritten = true;
+          await writeFile(tempPath, content.slice(0, 200_000), { encoding: "utf8", flag: "wx" });
+          try {
+            await rename(tempPath, handoffPath);
+          } catch (error) {
+            await rm(tempPath, { force: true });
+            throw error;
+          }
           log("INFO", "handoff_written", {
             sessionID,
-            path: handoffPath,
             source,
             bytes: Buffer.byteLength(content.slice(0, 200_000), "utf8"),
           });
         } catch (error) {
-          log("ERROR", "handoff_write_failed", { sessionID, path: handoffPath, error: safeError(error) });
+          log("ERROR", "handoff_write_failed", { sessionID, code: error?.code });
+          await context.storage.remove(key);
+          return;
         }
 
+        if (!counts.eligible) {
+          await context.storage.set(key, { status: "deferred", reason, at: startedAt, handoffSource: source });
+          await showProgress(sessionID, sessionInfo, counts, totalTokens, true);
+          log("INFO", "handoff_deferred", { sessionID, reason, ...counts, handoffSource: source });
+          return;
+        }
+
+        highUsage.delete(sessionID);
         let newSessionID;
         try {
           const created = await context.session.create({
@@ -426,18 +570,18 @@ export function createPlugin(ctx) {
           log("INFO", "handoff_session_created", {
             sessionID,
             newSessionID,
-            title: created?.title,
           });
         } catch (error) {
           log("ERROR", "handoff_session_failed", { sessionID, error: safeError(error) });
+          if (!newSessionID) await context.storage.remove(key);
+          else await context.storage.set(key, { status: "prompt_failed", newSessionID });
+          return;
         }
 
-        const notifyTarget = newSessionID || sessionID;
-        const bodyParts = [];
-        if (newSessionID) bodyParts.push(`已新建接棒会话「接棒：${oldTitle}」并发送固定句`);
-        else bodyParts.push("新会话创建失败，请手动新建会话并发送固定句");
-        bodyParts.push(handoffWritten ? "HANDOFF.md 已写入项目根目录" : "HANDOFF.md 写入失败，请检查日志");
-        bodyParts.push(`旧会话已停止（上下文 ${Math.round(ratio * 100)}%）`);
+        const notifyTarget = newSessionID;
+        const bodyParts = ["HANDOFF.md 已写入项目根目录", "已新建接棒会话并发送固定句"];
+        if (source === "fallback") bodyParts.push("使用本地恢复记录，需核对进度");
+        if (totalTokens) bodyParts.push(`上下文 ${Math.round(ratio * 100)}%`);
         const baseTitle = String(oldTitle).replace(/^\[已交接\]\s*/, "");
         try {
           await context.session.update({ sessionID, title: `[已交接] ${baseTitle}`.slice(0, 120) });
@@ -468,8 +612,8 @@ export function createPlugin(ctx) {
             at: startedAt,
             completedAt: Date.now(),
             model: `${model.providerID}/${model.id}`,
-            newSessionID: newSessionID || null,
-            handoffWritten,
+            newSessionID,
+            handoffWritten: true,
             handoffSource: source,
           });
         } catch (error) {
@@ -477,16 +621,21 @@ export function createPlugin(ctx) {
         }
         log("INFO", "handoff_complete", {
           sessionID,
-          newSessionID: newSessionID || null,
-          handoffWritten,
+          newSessionID,
+          handoffWritten: true,
           handoffSource: source,
           notifyTarget,
         });
       }
 
-      async function checkSession(sessionID) {
-        if (busy.has(sessionID)) return;
+      async function checkSession(sessionID, rejected = false) {
+        if (busy.has(sessionID)) {
+          recheck.set(sessionID, rejected || recheck.get(sessionID) === true);
+          return;
+        }
         busy.add(sessionID);
+        const pending = waitingForTools.get(sessionID);
+        waitingForTools.delete(sessionID);
         try {
           let messages;
           try {
@@ -495,15 +644,18 @@ export function createPlugin(ctx) {
             log("WARN", "session_context_failed", { sessionID, error: safeError(error) });
             return;
           }
-          const fill = latestContextFill(messages);
-          if (!fill || fill.state !== "measured") return;
+          let fill = latestContextFill(messages);
+          if (rejected && !fill?.message?.model) {
+            fill = { state: "measured", totalTokens: 0, message: await context.session.get({ sessionID }) };
+          }
+          if (fill?.state !== "measured") return;
           const model = fill.message.model;
           if (!model?.providerID || !model?.id) return;
           if (excluded.has(String(model.providerID).toLowerCase())) return;
 
+          const pirten = await pirtenProvider(model.providerID);
+          if (pirten === undefined || (!pirten && !fill.totalTokens)) return;
           const modelInfo = await getModelInfo(model.providerID, model.id);
-          const baseURL = await getProviderBaseURL(model.providerID);
-          const pirten = isPirtenProvider(model.providerID, baseURL, options);
           const limit = resolveLimit(modelInfo?.limit, pirten);
           if (!limit) {
             const onceKey = `${sessionID}:${model.providerID}/${model.id}`;
@@ -522,24 +674,53 @@ export function createPlugin(ctx) {
           }
 
           const ratio = fill.totalTokens / limit.value;
-          if (ratio < options.threshold) return;
-
           if (pirten) {
+            const existing = await context.storage.get(handoffKey(sessionID));
+            if (existing && existing.status !== "deferred") return;
+            if (fill.totalTokens >= WARN_TOKENS) highUsage.add(sessionID);
+            else if (fill.totalTokens) highUsage.delete(sessionID);
+            const counts = conversationCounts(messages);
+            const sessionInfo = await context.session.get({ sessionID });
+            const overflow = rejected || isContextLimitError(fill.message.error);
+            const reason = overflow ? "context_limit" : pending ?? existing?.reason ?? handoffReason(messages, fill.totalTokens, ratio, options.threshold);
+            if (!reason || (existing && !counts.eligible)) {
+              await showProgress(sessionID, sessionInfo, counts, fill.totalTokens, !!existing);
+              return;
+            }
+            const users = messages.filter((m) => m.type === "user");
+            if (users.length === 1 && users[0].text === HANDOFF_PROMPT && messages.filter((m) => m.type === "assistant").length <= 1) {
+              log("WARN", "handoff_loop_prevented", { sessionID });
+              return;
+            }
+            if (messages.some((m) => m.type === "assistant" && m.content?.some((part) => part.type === "tool" &&
+              (part.state?.status === "running" || part.state?.status === "streaming")))) {
+              waitingForTools.set(sessionID, reason);
+              return;
+            }
             await triggerHandoff({
               sessionID,
+              reason,
               model,
               message: fill.message,
+              messages,
+              counts,
+              sessionInfo,
               totalTokens: fill.totalTokens,
               ratio,
               limit,
             });
-          } else {
+          } else if (ratio >= options.threshold) {
             await triggerCompact({ sessionID, model, ratio, limit });
           }
         } catch (error) {
           log("ERROR", "check_session_failed", { sessionID, error: safeError(error) });
         } finally {
           busy.delete(sessionID);
+          if (recheck.has(sessionID)) {
+            const retry = recheck.get(sessionID);
+            recheck.delete(sessionID);
+            await checkSession(sessionID, retry);
+          }
         }
       }
 
@@ -548,20 +729,18 @@ export function createPlugin(ctx) {
         try {
           for await (const event of context.event.subscribe({ signal: controller.signal })) {
             if (!event || event.location?.directory !== directory) continue;
-            if (event.type === "session.step.ended" || event.type === "session.step.failed") {
-              const sessionID = event.data?.sessionID;
-              if (sessionID) {
-                void checkSession(sessionID).catch((error) => {
-                  log("ERROR", "check_session_failed", { sessionID, error: safeError(error) });
-                });
-              }
+            const sessionID = event.data?.sessionID;
+            if (!sessionID) continue;
+            const rejected = (event.type === "session.step.failed" || event.type === "session.execution.failed" ||
+              event.type === "session.retry.scheduled") && isContextLimitError(event.data.error);
+            const toolEnded = event.type === "session.tool.success" || event.type === "session.tool.failed";
+            if (rejected || event.type === "session.step.ended" || event.type === "session.step.failed" ||
+                (toolEnded && (waitingForTools.has(sessionID) || busy.has(sessionID)))) {
+              void checkSession(sessionID, rejected);
             } else if (event.type === "session.compaction.ended" || event.type === "session.compaction.failed") {
-              const sessionID = event.data?.sessionID;
-              if (sessionID) {
-                void clearPendingCompaction(sessionID, event.type).catch((error) => {
-                  log("ERROR", "compact_reset_failed", { sessionID, error: safeError(error) });
-                });
-              }
+              void clearPendingCompaction(sessionID, event.type).catch((error) => {
+                log("ERROR", "compact_reset_failed", { sessionID, error: safeError(error) });
+              });
             }
           }
         } catch (error) {
@@ -572,11 +751,9 @@ export function createPlugin(ctx) {
       })();
 
       log("INFO", "plugin_loaded", {
-        directory,
         enabled: options.enabled,
         threshold: options.threshold,
         pirtenProviderIDs: options.pirtenProviderIDs,
-        pirtenBaseURLs: options.pirtenBaseURLs,
         excludedProviderIDs: options.excludedProviderIDs,
         appVersion: context.app?.version,
       });
@@ -584,6 +761,8 @@ export function createPlugin(ctx) {
       return () => {
         controller.abort();
         void loop.catch(() => {});
+        skillHook.dispose();
+        promptHook.dispose();
       };
     },
   };
@@ -597,6 +776,9 @@ export const __test = {
   isPirtenProvider,
   contextTokens,
   latestContextFill,
+  handoffReason,
+  conversationCounts,
+  isContextLimitError,
   hasDeclaredLimit,
   resolveLimit,
   stripCodeFence,

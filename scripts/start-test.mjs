@@ -27,7 +27,7 @@ if (!fs.existsSync(exe) || !fs.existsSync(serve)) {
 }
 
 const dirs = {
-  config: path.join(testRoot, "config"),
+  skill: path.join(testRoot, ".agents", "skills", "session-handoff"),
   logs: path.join(testRoot, "logs"),
   work: path.join(testRoot, "work"),
   xdgConfig: path.join(testRoot, "xdg-config"),
@@ -55,6 +55,7 @@ const config = {
         "mock-pirten-high": model("Mock Pirten High", { input: 1000, context: 2000, output: 500 }),
         "mock-pirten-low": model("Mock Pirten Low", { input: 1000, context: 2000, output: 500 }),
         "mock-pirten-nolimit": model("Mock Pirten NoLimit"),
+        "mock-pirten-overflow": model("Mock Pirten Overflow"),
         "mock-pirten-inverse": model("Mock Pirten Input>Context", { input: 2000, context: 1000, output: 500 }),
         "mock-pirten-tool": model("Mock Pirten Tool", { input: 1000, context: 2000, output: 500 }),
       },
@@ -72,8 +73,7 @@ const config = {
   },
   plugins: [{ package: repo, options: pluginOptions }],
 };
-const configPath = path.join(dirs.config, "opencode.json");
-fs.writeFileSync(configPath, JSON.stringify(config, null, 2) + "\n", "utf8");
+fs.writeFileSync(path.join(dirs.skill, "SKILL.md"), "---\nname: session-handoff\ndescription: test fixture\n---\n# MOCK-HANDOFF-RULES\n", "utf8");
 
 function spawnDetached(cmd, cmdArgs, cwd, env, outFile, errFile) {
   const outFd = fs.openSync(outFile, "w");
@@ -85,16 +85,27 @@ function spawnDetached(cmd, cmdArgs, cwd, env, outFile, errFile) {
   return child.pid;
 }
 
+const isolatedEnv = {
+  ...Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(path|pathext|systemroot|windir|comspec|temp|tmp)$/i.test(key))),
+  HOME: testRoot,
+  USERPROFILE: testRoot,
+  APPDATA: dirs.xdgConfig,
+  LOCALAPPDATA: dirs.xdgData,
+};
 const mockScript = path.join(scriptDir, "mock-openai.mjs");
-const m1 = spawnDetached(process.execPath, [mockScript, String(mockA)], testRoot, process.env, path.join(dirs.logs, `mock-${mockA}.out.log`), path.join(dirs.logs, `mock-${mockA}.err.log`));
-const m2 = spawnDetached(process.execPath, [mockScript, String(mockB)], testRoot, process.env, path.join(dirs.logs, `mock-${mockB}.out.log`), path.join(dirs.logs, `mock-${mockB}.err.log`));
+const m1 = spawnDetached(process.execPath, [mockScript, String(mockA)], testRoot, isolatedEnv, path.join(dirs.logs, `mock-${mockA}.out.log`), path.join(dirs.logs, `mock-${mockA}.err.log`));
+const m2 = spawnDetached(process.execPath, [mockScript, String(mockB)], testRoot, isolatedEnv, path.join(dirs.logs, `mock-${mockB}.out.log`), path.join(dirs.logs, `mock-${mockB}.err.log`));
 
 const outLog = path.join(dirs.logs, "server.out.log");
 const errLog = path.join(dirs.logs, "server.err.log");
 const env = {
-  ...process.env,
+  ...isolatedEnv,
   ELECTRON_RUN_AS_NODE: "1",
-  OPENCODE_CONFIG: configPath,
+  OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
+  OPENCODE_TEST_HOME: testRoot,
+  OPENCODE_DISABLE_PROJECT_CONFIG: "1",
+  OPENCODE_DISABLE_CLAUDE_CODE: "1",
+  OPENCODE_DISABLE_MODELS_FETCH: "1",
   XDG_CONFIG_HOME: dirs.xdgConfig,
   XDG_DATA_HOME: dirs.xdgData,
   XDG_CACHE_HOME: dirs.xdgCache,
@@ -122,9 +133,6 @@ for (let i = 0; i < 60; i += 1) {
 }
 if (!ready) {
   console.error("server not ready");
-  for (const f of [outLog, errLog]) {
-    try { console.error(`--- ${f}\n${fs.readFileSync(f, "utf8").slice(-2000)}`); } catch {}
-  }
   process.exit(1);
 }
 console.log(`server ready port=${serverPort}`);
