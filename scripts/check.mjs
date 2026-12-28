@@ -179,6 +179,13 @@ check("user prompts count when sent, including continue and consecutive messages
   assert.deepEqual(conversationCounts([question(HANDOFF_PROMPT), question("短消息")]), { assistants: 0, questions: 1, eligible: false });
 });
 
+check("plugin messages cannot supply the second question even after 15 replies", () => {
+  const notice = { ...question("plugin status"), metadata: { source: "pirten-handoff" } };
+  const history = [question("task"), ...replies(15), notice];
+  assert.deepEqual(conversationCounts(history), { assistants: 15, questions: 1, eligible: false });
+  assert.equal(conversationCounts([...history, question(notice.text)]).eligible, true);
+});
+
 check("automatic prompts, errors, empty messages and extra parallel tools cannot inflate counts", () => {
   const history = [question(` ${HANDOFF_PROMPT} `), reply, question(" "), reply, { type: "synthetic" },
     question("task"), question("clarification"), { type: "assistant", finish: "tool-calls", content: [
@@ -209,6 +216,8 @@ try {
     storage: { get: () => undefined },
     event: { async *subscribe({ signal }) { await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true })); } },
   });
+  await promptHook({ sessionID: "prompt-session", prompt: { text: "plugin status" }, metadata: { source: "pirten-handoff" } });
+  assert.equal(promptUpdates.length, 0, "plugin notices must not increase the title question count");
   await promptHook({ sessionID: "prompt-session", prompt: { text: "继续" } });
   assert.equal(promptUpdates.at(-1)?.title, "[助手 1/15 · 提问 2/2 · 用量未知] prompt");
   promptDispose();
@@ -227,8 +236,13 @@ try {
   messages.splice(1, 0, question("two"));
   messages.unshift(question("one"));
   const prompts = [];
+  const interruptions = [];
+  const summaries = [];
   const storage = new Map();
   let hook;
+  let saved, escalate;
+  const firstSave = new Promise((resolve) => { saved = resolve; });
+  const risk = new Promise((resolve) => { escalate = resolve; });
   let finish;
   const done = new Promise((resolve) => { finish = resolve; });
   const dispose = await plugin.setup({
@@ -240,17 +254,27 @@ try {
       hook(name, callback) { if (name === "context") hook = callback; return { dispose() {} }; },
       context: () => messages,
       get: () => ({ location, model, title: "fixture" }),
-      interrupt: () => ({ interrupted: true }),
-      generate: () => ({ text: "# Test summary" }),
+      interrupt(input) { interruptions.push(input); return { interrupted: true }; },
+      generate() {
+        summaries.push(interruptions.length);
+        return { text: "# Test summary" };
+      },
       create: () => ({ id: "next" }),
       prompt: (input) => prompts.push(input),
       update() {},
     },
     storage: {
       get: (key) => storage.get(key),
-      set(key, value) { storage.set(key, value); if (value.status === "done") finish(); },
+      set(key, value) {
+        storage.set(key, value);
+        if (value.status !== "started") saved();
+        if (value.status === "done") finish();
+      },
     },
     event: { async *subscribe() {
+      yield { type: "session.step.ended", location, data: { sessionID } };
+      yield { type: "session.step.ended", location, data: { sessionID } };
+      await risk;
       yield { type: "session.step.ended", location, data: { sessionID } };
       yield { type: "session.step.ended", location, data: { sessionID } };
     } },
@@ -262,11 +286,20 @@ try {
   await hook({ model, system });
   assert.equal(system.length, 1);
   assert.ok(system[0].text.includes("session-handoff"));
+  await firstSave;
+  assert.equal(await readFile(path.join(directory, "HANDOFF.md"), "utf8"), "# Test summary\n");
+  assert.deepEqual(interruptions, [], "78 turns alone must not interrupt even a qualified session");
+  assert.deepEqual(prompts, [], "78 turns alone must not send any prompt");
+  console.log(`ok ${++passed} - 78 turns without usage save only a snapshot, alias and exclusions`);
+  messages.at(-1).tokens = { total: 180_000 };
+  escalate();
   await done;
   await dispose();
+  assert.deepEqual(summaries, [0, 1], "only qualifying context risk stops execution before summarizing");
+  assert.deepEqual(interruptions, [{ sessionID, resume: false }]);
   assert.deepEqual(prompts, [{ sessionID: "next", text: HANDOFF_PROMPT }]);
   assert.equal(await readFile(path.join(directory, "HANDOFF.md"), "utf8"), "# Test summary\n");
-  console.log(`ok ${++passed} - 78 turns without usage, duplicate events, alias and exclusions`);
+  console.log(`ok ${++passed} - later context risk after a snapshot switches once despite duplicate events`);
 } finally {
   await rm(directory, { recursive: true, force: true });
 }

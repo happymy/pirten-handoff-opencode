@@ -48,7 +48,7 @@ async function loadInstructions() {
   return [
     SKILL_MARKER, "当前 Pirten 会话强制遵守 session-handoff，规则已注入，无需重复调用技能。",
     rules,
-    `插件在助手回复和工具调用合计达到 ${TURN_LIMIT} 次、上下文达到 ${TOKEN_LIMIT} tokens 或更早达到比例阈值时等待当前工具结束并保存 HANDOFF.md。仅当助手回复至少 ${MIN_ASSISTANTS} 次且已发送的非空提问至少 ${MIN_QUESTIONS} 轮时，插件才会自动新建接棒会话。未达标时停止扩展任务，不得凑轮次、重复写入或自行新建会话。`,
+    `插件在助手回复和工具调用合计达到 ${TURN_LIMIT} 次时仅保存 HANDOFF.md 快照，不中断或切换会话。上下文达到 ${TOKEN_LIMIT} tokens、比例阈值或被服务端拒绝时，等待当前工具结束并保存交接单。仅当助手回复至少 ${MIN_ASSISTANTS} 次且真实用户非空提问至少 ${MIN_QUESTIONS} 轮时才中断并自动接棒。未达标时保留当前会话，不得凑轮次、重复写入或自行新建会话。`,
     "禁止读取 OpenCode 配置文件。",
   ].join("\n\n");
 }
@@ -181,7 +181,7 @@ function conversationCounts(messages) {
   for (const message of messages) {
     if (message.type === "user") {
       const text = message.text?.trim();
-      if (text && text !== HANDOFF_PROMPT) questions++;
+      if (text && text !== HANDOFF_PROMPT && message.metadata?.source !== SERVICE) questions++;
       continue;
     }
     if (message.type !== "assistant" || message.error || message.finish === "error" ||
@@ -296,6 +296,10 @@ function fallbackHandoff({ sessionID, title, providerID, modelID, totalTokens, l
 
 function handoffKey(sessionID) {
   return `handoff/${sessionID}`;
+}
+
+function isDeferred(marker) {
+  return marker?.status === "deferred" && marker.reason !== "turns";
 }
 
 function compactKey(sessionID) {
@@ -435,9 +439,9 @@ export function createPlugin(ctx) {
         }
       }
 
-      const promptHook = await context.session.hook("prompt", async ({ sessionID, prompt }) => {
+      const promptHook = await context.session.hook("prompt", async ({ sessionID, prompt, metadata }) => {
         const text = prompt?.text?.trim();
-        if (!sessionID || !text || text === HANDOFF_PROMPT) return;
+        if (!sessionID || !text || text === HANDOFF_PROMPT || metadata?.source === SERVICE) return;
         let messages;
         try {
           messages = await context.session.context({ sessionID });
@@ -451,7 +455,7 @@ export function createPlugin(ctx) {
         if (!model?.providerID || excluded.has(String(model.providerID).toLowerCase()) || !(await pirtenProvider(model.providerID))) return;
         let deferred = false;
         try {
-          deferred = (await context.storage.get(handoffKey(sessionID)))?.status === "deferred";
+          deferred = isDeferred(await context.storage.get(handoffKey(sessionID)));
         } catch (error) {
           log("WARN", "handoff_marker_read_failed", { sessionID, error: safeError(error) });
         }
@@ -487,14 +491,16 @@ export function createPlugin(ctx) {
 
         const oldTitle = redact(taskTitle(sessionInfo?.title || sessionID));
         const targetDir = sessionInfo?.location?.directory || directory;
-
-        try {
-          const result = await context.session.interrupt({ sessionID, resume: false });
-          log("INFO", "old_session_interrupted", { sessionID, interrupted: result?.interrupted === true });
-        } catch (error) {
-          log("ERROR", "old_session_interrupt_failed", { sessionID, error: safeError(error) });
-          await context.storage.remove(key);
-          return;
+        const canSwitch = reason !== "turns" && counts.eligible;
+        if (canSwitch) {
+          try {
+            const result = await context.session.interrupt({ sessionID, resume: false });
+            log("INFO", "old_session_interrupted", { sessionID, interrupted: result?.interrupted === true });
+          } catch (error) {
+            log("ERROR", "old_session_interrupt_failed", { sessionID, error: safeError(error) });
+            await context.storage.remove(key);
+            return;
+          }
         }
 
         let content;
@@ -544,10 +550,24 @@ export function createPlugin(ctx) {
           return;
         }
 
-        if (!counts.eligible) {
-          await context.storage.set(key, { status: "deferred", reason, at: startedAt, handoffSource: source });
-          await showProgress(sessionID, sessionInfo, counts, totalTokens, true);
-          log("INFO", "handoff_deferred", { sessionID, reason, ...counts, handoffSource: source });
+        if (!canSwitch) {
+          const status = reason === "turns" ? "snapshot" : "deferred";
+          await context.storage.set(key, { status, reason, at: startedAt, handoffSource: source });
+          await showProgress(sessionID, sessionInfo, counts, totalTokens, status === "deferred");
+          if (status === "deferred" && counts.questions === 1) {
+            try {
+              await context.session.prompt({
+                sessionID,
+                text: `[${SERVICE}] 已保存 HANDOFF.md，当前会话保留。真实提问 1/2，此插件通知不计入提问。`,
+                metadata: { source: SERVICE },
+                resume: false,
+              });
+              log("INFO", "handoff_notice_queued", { sessionID });
+            } catch (error) {
+              log("WARN", "handoff_notice_failed", { sessionID, error: safeError(error) });
+            }
+          }
+          log("INFO", `handoff_${status}`, { sessionID, reason, ...counts, handoffSource: source });
           return;
         }
 
@@ -676,15 +696,20 @@ export function createPlugin(ctx) {
           const ratio = fill.totalTokens / limit.value;
           if (pirten) {
             const existing = await context.storage.get(handoffKey(sessionID));
-            if (existing && existing.status !== "deferred") return;
+            if (existing && existing.status !== "deferred" && existing.status !== "snapshot") return;
             if (fill.totalTokens >= WARN_TOKENS) highUsage.add(sessionID);
             else if (fill.totalTokens) highUsage.delete(sessionID);
             const counts = conversationCounts(messages);
             const sessionInfo = await context.session.get({ sessionID });
             const overflow = rejected || isContextLimitError(fill.message.error);
-            const reason = overflow ? "context_limit" : pending ?? existing?.reason ?? handoffReason(messages, fill.totalTokens, ratio, options.threshold);
-            if (!reason || (existing && !counts.eligible)) {
-              await showProgress(sessionID, sessionInfo, counts, fill.totalTokens, !!existing);
+            const deferred = isDeferred(existing);
+            let reason = pending ?? (deferred ? existing.reason : undefined);
+            if (overflow) reason = "context_limit";
+            else if (!reason || reason === "turns") {
+              reason = handoffReason(messages, fill.totalTokens, ratio, options.threshold) ?? reason;
+            }
+            if (!reason || (existing && reason === "turns") || (deferred && !counts.eligible)) {
+              await showProgress(sessionID, sessionInfo, counts, fill.totalTokens, deferred);
               return;
             }
             const users = messages.filter((m) => m.type === "user");
