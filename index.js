@@ -6,6 +6,8 @@ export const SERVICE = "pirten-handoff";
 export const HANDOFF_PROMPT = "请阅读项目根目录的 HANDOFF.md，核对当前代码与进度后继续未完成任务。";
 export const PIRTEN_DEFAULT_LIMIT = 250_000;
 const TURN_LIMIT = 78;
+const ASSISTANT_HANDOFF = 79;
+const ASSISTANT_LIMIT = 100;
 const MIN_ASSISTANTS = 15;
 const MIN_QUESTIONS = 2;
 const WARN_TOKENS = 160_000;
@@ -67,7 +69,7 @@ async function loadInstructions() {
   return [
     SKILL_MARKER, "当前 Pirten 会话强制遵守 session-handoff，规则已注入，无需重复调用技能。",
     rules,
-    `插件在助手回复和工具调用合计达到 ${TURN_LIMIT} 次时仅保存 HANDOFF.md 快照，不中断或切换会话。上下文达到 ${TOKEN_LIMIT} tokens、比例阈值或被服务端拒绝时，等待当前工具结束并保存交接单。仅当助手回复至少 ${MIN_ASSISTANTS} 次且真实用户非空提问至少 ${MIN_QUESTIONS} 轮时才中断并自动接棒。未达标时保留当前会话，不得凑轮次、重复写入或自行新建会话。`,
+    `交接由插件执行，次数以本段为准。助手回复和工具调用合计达到 ${TURN_LIMIT} 次时仅保存 HANDOFF.md 快照，继续当前任务。助手回复上限为 ${ASSISTANT_LIMIT} 次，达到 ${ASSISTANT_HANDOFF} 次即自动接棒，不等待更多提问，同一条回复中的工具不另计。更早遇到上下文达到 ${TOKEN_LIMIT} tokens、比例阈值或服务端拒绝时，仍需助手回复至少 ${MIN_ASSISTANTS} 次且提问至少 ${MIN_QUESTIONS} 轮才自动接棒。插件会等待当前工具结束。不得凑轮次、重复写入或自行新建会话。`,
     "禁止读取 OpenCode 配置文件。",
   ].join("\n\n");
 }
@@ -180,7 +182,8 @@ function latestContextFill(messages) {
   return null;
 }
 
-function handoffReason(messages, totalTokens, ratio, threshold) {
+function handoffReason(messages, totalTokens, ratio, threshold, assistants = conversationCounts(messages).assistants) {
+  if (assistants >= ASSISTANT_HANDOFF) return "assistants";
   if (totalTokens >= TOKEN_LIMIT) return "tokens";
   if (ratio >= threshold) return "ratio";
   let turns = 0;
@@ -210,16 +213,17 @@ function conversationCounts(messages) {
         (part.type === "tool" && part.state?.status === "completed"))) continue;
     assistants++;
   }
-  return { assistants, questions, eligible: assistants >= MIN_ASSISTANTS && questions >= MIN_QUESTIONS };
+  const eligible = assistants >= ASSISTANT_HANDOFF || (assistants >= MIN_ASSISTANTS && questions >= MIN_QUESTIONS);
+  return { assistants, questions, eligible };
 }
 
 function taskTitle(title) {
-  return title.replace(/^\[(?:待交接 · )?助手 \d+\/15 · 提问 \d+\/2 · [^\]]+\] /, "");
+  return title.replace(/^\[(?:待交接 · )?助手 \d+\/\d+ · 提问 \d+\/2 · [^\]]+\] /, "");
 }
 
 function progressTitle(title, { assistants, questions }, tokens, deferred) {
   const usage = tokens >= 1000 ? `${Math.floor(tokens / 1000)}K` : tokens || "用量未知";
-  return `[${deferred ? "待交接 · " : ""}助手 ${assistants}/${MIN_ASSISTANTS} · 提问 ${questions}/${MIN_QUESTIONS} · ${usage}] ${taskTitle(title)}`;
+  return `[${deferred ? "待交接 · " : ""}助手 ${assistants}/${ASSISTANT_LIMIT} · 提问 ${questions}/${MIN_QUESTIONS} · ${usage}] ${taskTitle(title)}`;
 }
 
 /**
@@ -577,7 +581,9 @@ export function createPlugin(ctx) {
         }
 
         if (!canSwitch) {
-          const status = reason === "turns" || reason === "context_limit" ? "deferred" : counts.questions < MIN_QUESTIONS ? "priming" : "warming";
+          let status = "deferred";
+          if (reason === "turns") status = "snapshot";
+          if (reason === "tokens" || reason === "ratio") status = counts.questions < MIN_QUESTIONS ? "priming" : "warming";
           const marker = {
             ...(existing || {}),
             status,
@@ -756,20 +762,20 @@ export function createPlugin(ctx) {
             let reason = pending ?? (deferred ? existing.reason : undefined);
             if (overflow) reason = "context_limit";
             else if (!reason || reason === "turns") {
-              reason = handoffReason(messages, fill.totalTokens, ratio, options.threshold) ?? reason;
+              reason = handoffReason(messages, fill.totalTokens, ratio, options.threshold, counts.assistants) ?? reason;
             }
-            if (!reason || (existing && reason === "turns") || (existing?.status === "deferred" && !counts.eligible)) {
+            if (reason && messages.some((m) => m.type === "assistant" && m.content?.some((part) => part.type === "tool" &&
+              (part.state?.status === "running" || part.state?.status === "streaming")))) {
+              waitingForTools.set(sessionID, reason);
+              return;
+            }
+            if (!reason || (existing && reason === "turns") || (deferred && existing.status === "deferred" && !counts.eligible)) {
               await showProgress(sessionID, sessionInfo, counts, fill.totalTokens, deferred);
               return;
             }
             const users = messages.filter((m) => m.type === "user");
             if (users.length === 1 && users[0].text === HANDOFF_PROMPT && messages.filter((m) => m.type === "assistant").length <= 1) {
               log("WARN", "handoff_loop_prevented", { sessionID });
-              return;
-            }
-            if (messages.some((m) => m.type === "assistant" && m.content?.some((part) => part.type === "tool" &&
-              (part.state?.status === "running" || part.state?.status === "streaming")))) {
-              waitingForTools.set(sessionID, reason);
               return;
             }
             await triggerHandoff({

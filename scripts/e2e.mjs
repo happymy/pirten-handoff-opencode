@@ -139,15 +139,33 @@ async function runTriggerMode() {
     const mark = readLog().length;
     const { sid, msgs } = await createCase({ providerID: "pirten-mock", modelID: "mock-pirten-low", text: "low case", title: "case low" });
     assert(lastReply(msgs) === "MOCK-OK rules=1", "first model request includes the skill exactly once", lastReply(msgs));
-    assert((await sessionInfo(sid)).title === "[助手 1/15 · 提问 1/2 · 105] case low", "first reply shows session metrics");
+    assert((await sessionInfo(sid)).title === "[助手 1/100 · 提问 1/2 · 105] case low", "first reply shows session metrics");
     assert(lastReply(await followUp(sid, "follow up")) === "MOCK-OK rules=1", "later requests still include the skill once");
-    assert((await sessionInfo(sid)).title === "[助手 2/15 · 提问 2/2 · 105] case low", "title updates once and retains the original text");
+    assert((await sessionInfo(sid)).title === "[助手 2/100 · 提问 2/2 · 105] case low", "title updates once and retains the original text");
     await sleep(1200);
     const logs = pluginLogsSince(mark).filter((l) => l.context?.sessionID === sid);
     const after = await listSessions();
     const handoffs = after.filter((s) => s.title === "接棒：case low" && !initialSessions.some((x) => x.id === s.id));
     assert(logs.length === 0, "no plugin action for below-threshold session", logs);
     assert(handoffs.length === 0, "no handoff session created", handoffs.map((s) => s.title));
+
+    console.log("case pirten 79 successful replies at low usage");
+    for (let n = 3; n <= 78; n++) await followUp(sid, `step ${n}`);
+    await waitForLog(mark, (l) => l.context?.sessionID === sid && l.message === "handoff_snapshot", 5000);
+    const before = pluginLogsSince(mark).filter((l) => l.context?.sessionID === sid);
+    assert(before.filter((l) => l.message === "handoff_snapshot").length === 1, "78 turns save one snapshot");
+    assert((await sessionInfo(sid)).title === "[助手 78/100 · 提问 78/2 · 105] case low", "78 replies keep the original session active");
+    assert(!before.some((l) => l.message === "old_session_interrupted"), "no early interruption");
+    await followUp(sid, "step 79");
+    const completed = await waitForLog(mark, (l) => l.context?.sessionID === sid && l.message === "handoff_complete");
+    const mine = completed.filter((l) => l.context?.sessionID === sid);
+    assert(mine.some((l) => l.message === "handoff_triggered" && l.context.reason === "assistants" && l.context.assistants === 79), "79 replies trigger handoff without context pressure");
+    assert(mine.filter((l) => l.message === "handoff_written").length === 2, "the handoff refreshes the earlier snapshot");
+    assert((await sessionInfo(sid)).title === "[已交接] case low", "old session marked after reply 79");
+    const next = (await listSessions()).filter((s) => s.title.endsWith("接棒：case low"));
+    assert(next.length === 1, "exactly one continuation after reply 79");
+    const history = await waitIdle(next[0].id, 5000, 1);
+    assert(history.some((m) => m.type === "user" && m.text === HANDOFF_PROMPT) && lastReply(history)?.includes("MOCK-SUMMARY"), "continuation receives and answers the handoff prompt");
   }
 
   {

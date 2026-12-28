@@ -172,11 +172,27 @@ const question = (text) => ({ type: "user", text });
 const reply = { type: "assistant", finish: "stop", content: [{ type: "text", text: "ok" }] };
 const replies = (n) => Array(n).fill(reply);
 
+check("the 79th successful assistant reply triggers handoff independently of tool count and usage", () => {
+  const tool = { type: "tool", state: { status: "completed" } };
+  const messages = [...replies(77), { ...reply, content: [tool, tool, tool] }, { ...reply, finish: "error" }];
+  assert.equal(handoffReason(messages, 105, 0.01, 0.8), "turns");
+  messages.push(reply);
+  assert.equal(handoffReason(messages, 0, 0, 0.8), "assistants");
+  assert.equal(handoffReason([...messages, reply], 105, 0.01, 0.8), "assistants");
+});
+
 check("14/2 and 15/1 wait; exactly 15/2 qualifies", () => {
   const history = [question("one"), reply, question("two"), ...replies(14)];
   assert.deepEqual(conversationCounts([question("one"), ...replies(15)]), { assistants: 15, questions: 1, eligible: false });
   assert.deepEqual(conversationCounts(history.slice(0, -1)), { assistants: 14, questions: 2, eligible: false });
   assert.deepEqual(conversationCounts(history), { assistants: 15, questions: 2, eligible: true });
+});
+
+check("a single user request can hand off at 79 replies, never at 78", () => {
+  const history = [question("task"), ...replies(78)];
+  assert.equal(conversationCounts(history).eligible, false);
+  assert.equal(conversationCounts([...history, reply]).eligible, true);
+  assert.equal(conversationCounts([...history, reply, reply]).eligible, true);
 });
 
 check("user prompts count when sent, including continue and consecutive messages", () => {
@@ -216,19 +232,19 @@ try {
     session: {
       hook(name, callback) { if (name === "prompt") promptHook = callback; return { dispose() {} }; },
       context: () => promptMessages,
-      get: () => ({ location: { directory: promptDirectory }, model: { providerID: "pirten", id: "test" }, title: "prompt" }),
+      get: () => ({ location: { directory: promptDirectory }, model: { providerID: "pirten", id: "test" }, title: "[助手 1/15 · 提问 1/2 · 用量未知] prompt" }),
       update: (input) => promptUpdates.push(input),
     },
     storage: { get: () => undefined },
     event: { async *subscribe({ signal }) { await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true })); } },
   });
   await promptHook({ sessionID: "prompt-session", prompt: { text: HANDOFF_PROMPT } });
-  assert.equal(promptUpdates.at(-1)?.title, "[助手 1/15 · 提问 2/2 · 用量未知] prompt");
+  assert.equal(promptUpdates.at(-1)?.title, "[助手 1/100 · 提问 2/2 · 用量未知] prompt");
   promptMessages.push(question(HANDOFF_PROMPT));
   await promptHook({ sessionID: "prompt-session", prompt: { text: "plugin status" }, metadata: { source: "pirten-handoff" } });
-  assert.equal(promptUpdates.at(-1)?.title, "[助手 1/15 · 提问 2/2 · 用量未知] prompt", "legacy notices remain excluded");
+  assert.equal(promptUpdates.at(-1)?.title, "[助手 1/100 · 提问 2/2 · 用量未知] prompt", "legacy notices remain excluded");
   await promptHook({ sessionID: "prompt-session", prompt: { text: "继续" } });
-  assert.equal(promptUpdates.at(-1)?.title, "[助手 1/15 · 提问 3/2 · 用量未知] prompt");
+  assert.equal(promptUpdates.at(-1)?.title, "[助手 1/100 · 提问 3/2 · 用量未知] prompt");
   promptDispose();
   console.log(`ok ${++passed} - prompt hook counts continue before assistant reply`);
 } finally {
@@ -323,14 +339,13 @@ await checkAsync("priming and warming markers continue until one handoff", async
   }
 });
 
-const directory = await mkdtemp(path.join(tmpdir(), "pirten-handoff-check-"));
-try {
+async function checkSnapshotUpgrade(trigger) {
+  const directory = await mkdtemp(path.join(tmpdir(), "pirten-handoff-check-"));
   const location = { directory };
   const model = { providerID: "pirten", id: "test" };
   const sessionID = "fixture";
   const messages = Array.from({ length: 39 }, () => ({ type: "assistant", model, finish: "tool-calls", content: [{ type: "tool", state: { status: "completed" } }] }));
-  messages.splice(2, 0, question("three"));
-  messages.splice(1, 0, question("two"));
+  if (trigger !== "assistants") messages.splice(1, 0, question("two"));
   messages.unshift(question("one"));
   const prompts = [];
   const interruptions = [];
@@ -369,35 +384,51 @@ try {
       },
     },
     event: { async *subscribe() {
-      yield { type: "session.step.ended", location, data: { sessionID } };
-      yield { type: "session.step.ended", location, data: { sessionID } };
+      const step = { type: "session.step.ended", location, data: { sessionID } };
+      yield step;
+      yield step;
       await risk;
-      yield { type: "session.step.ended", location, data: { sessionID } };
-      yield { type: "session.step.ended", location, data: { sessionID } };
+      if (trigger !== "tokens") {
+        const tool = { type: "tool", state: { status: "running" } };
+        messages.push(...replies(39), { type: "assistant", model, finish: "tool-calls", content: [tool] });
+        yield step;
+        await new Promise(setImmediate);
+        tool.state.status = "completed";
+        yield { ...step, type: "session.tool.success" };
+        yield { ...step, type: "session.tool.success" };
+      } else {
+        messages.at(-1).tokens = { total: 180_000 };
+        yield step;
+        yield step;
+      }
     } },
   });
-  const system = [];
-  await hook({ model: { providerID: "ignored" }, system });
-  assert.equal(system.length, 0);
-  await hook({ model: { providerID: "alias" }, system });
-  await hook({ model, system });
-  assert.equal(system.length, 1);
-  assert.ok(system[0].text.includes("session-handoff"));
-  await firstSave;
-  assert.equal(await readFile(path.join(directory, "HANDOFF.md"), "utf8"), "# Test summary\n");
-  assert.deepEqual(interruptions, [], "78 turns alone must not interrupt even a qualified session");
-  assert.deepEqual(prompts, [], "78 turns alone must not send any prompt");
-  console.log(`ok ${++passed} - 78 turns without usage save only a snapshot, alias and exclusions`);
-  messages.at(-1).tokens = { total: 180_000 };
-  escalate();
-  await done;
-  await dispose();
-  assert.deepEqual(summaries, [0, 1], "only qualifying context risk stops execution before summarizing");
-  assert.deepEqual(interruptions, [{ sessionID, resume: false }]);
-  assert.deepEqual(prompts, [{ sessionID: "next", text: HANDOFF_PROMPT }]);
-  assert.equal(await readFile(path.join(directory, "HANDOFF.md"), "utf8"), "# Test summary\n");
-  console.log(`ok ${++passed} - later context risk after a snapshot switches once despite duplicate events`);
-} finally {
-  await rm(directory, { recursive: true, force: true });
+  try {
+    const system = [];
+    await hook({ model: { providerID: "ignored" }, system });
+    assert.equal(system.length, 0);
+    await hook({ model: { providerID: "alias" }, system });
+    await hook({ model, system });
+    assert.equal(system.length, 1);
+    assert.ok(system[0].text.includes("session-handoff"));
+    await firstSave;
+    assert.equal(await readFile(path.join(directory, "HANDOFF.md"), "utf8"), "# Test summary\n");
+    assert.deepEqual(interruptions, [], "78 turns alone must not interrupt the session");
+    assert.deepEqual(prompts, [], "78 turns alone must not send any prompt");
+    assert.equal(storage.get(`handoff/${sessionID}`).status, "snapshot");
+    if (trigger === "legacy snapshot") storage.set(`handoff/${sessionID}`, { status: "deferred", reason: "turns" });
+    escalate();
+    await done;
+    assert.deepEqual(summaries, [0, 1], "save a snapshot first, then refresh it once after interrupting");
+    assert.deepEqual(interruptions, [{ sessionID, resume: false }]);
+    assert.deepEqual(prompts, [{ sessionID: "next", text: HANDOFF_PROMPT }]);
+    assert.equal(await readFile(path.join(directory, "HANDOFF.md"), "utf8"), "# Test summary\n");
+  } finally {
+    dispose();
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+for (const trigger of ["tokens", "assistants", "legacy snapshot"]) {
+  await checkAsync(`78-turn snapshot then ${trigger} switches once despite duplicate events`, () => checkSnapshotUpgrade(trigger));
 }
 console.log(`\n${passed} checks passed`);
