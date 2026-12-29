@@ -78,7 +78,7 @@ OpenCode V2 全局插件：Pirten 从首轮自动加载 `session-handoff`，在�
 - **78 次快照阈值**：从 `session.context` 重新计数，每个 `assistant` 算一次，`content` 中每个 `tool` 另算一次。并行工具分别计算，文本片段、用户消息和重复事件不加次数。与标题里的助手回复数分开计数。
 - **用量**：取最近已结束的 assistant 消息的 `tokens.total`（> 0），没有则 `input + output + reasoning + cache.read + cache.write`，不跨步骤累加。遇到已完成的压缩记录不再向前查找。
 - **上限**：`min(limit.input ?? ∞, limit.context ?? ∞)`，`limitSource` 为较小者（`input` 或 `context`）。未声明 limit 时 pirten 用 `250000`（`pirten-default`），非 pirten 跳过并记录 `skip_no_limit` 日志。
-- **未声明判定**：OpenCode 2.6.7 会给无 limit 的模型自动填充 `{ context: 200000, output: 32000 }`（无 input）。运行时 limit 与该填充完全一致时视为未声明。
+- **未声明判定**：OpenCode 2.6.7 会给无 limit 的模型自动填充 `{ context: 200000, output: 32000 }`（无 input，且 cost 为空、time.released 为 0）。运行时 limit 与该填充完全一致时，只有模型带目录元数据（非空 cost 或 time.released > 0，例如内置模型 `opencode/deepseek-v4.1-flash-free`）才算显式声明，否则视为未声明。
 - **防重复**：`ctx.storage` 持久标记 `handoff/<sessionID>` 与 `compact/<sessionID>`。并发检查合并，接棒提示的第一次应答不会再触发接棒，以免递归创建会话。仅处理当前目录事件。日志的 `handoff_triggered.reason` 为 `turns`（快照）、`assistants`（助手回复）、`tokens`、`ratio` 或 `context_limit`。
 
 ## 重测步骤（不触碰真实 pirten）
@@ -121,7 +121,7 @@ node scripts/stop-test.mjs --clean
 
 ## 已知限制
 
-- 「未声明 limit」用 OpenCode 2.6.7 默认填充特征判定；若模型显式声明完全相同的 `{ context: 200000, output: 32000 }`（无 input），会被当作未声明。
+- 「未声明 limit」用 OpenCode 2.6.7 默认填充特征判定；显式声明完全相同 `{ context: 200000, output: 32000 }`（无 input）且无 cost/released 元数据的模型仍会被当作未声明。
 - 计量依据是已返回的用量。单次超长输入或工具输出仍可能跨过预留空间；客户端未将错误传给服务端插件时，插件无法获知该次失败。
 - `HANDOFF.md` 在会话目录（缺失时回退插件目录所在的工作位置）通过临时文件替换。正式切换时若中断、写入或创建失败，保留“待交接”，同一步的重复事件不会重新中断；后续步骤可重试。新会话已创建但提示发送失败时，保留 `prompt_failed`，需手动向该会话发送固定句，防止重复创建。
 - 上下文被拒绝或摘要生成失败时，恢复记录仅含任务标题、会话与模型信息、可用的文件快照路径和工具统计等，不复制原始对话和命令。需核对目标、代码与测试结论。常见凭据格式会被过滤，仍应避免在标题和对话里放敏感信息。

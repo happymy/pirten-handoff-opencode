@@ -104,6 +104,9 @@ check("latestContextFill mirrors OpenChamber fill logic", () => {
 check("hasDeclaredLimit detects OpenCode env-fill default", () => {
   assert.equal(hasDeclaredLimit(undefined), false);
   assert.equal(hasDeclaredLimit({ context: 200000, output: 32000 }), false);
+  assert.equal(hasDeclaredLimit({ context: 200000, output: 32000 }, { cost: [], time: { released: 0 } }), false);
+  assert.equal(hasDeclaredLimit({ context: 200000, output: 32000 }, { cost: [{ input: 0, output: 0 }], time: { released: 0 } }), true);
+  assert.equal(hasDeclaredLimit({ context: 200000, output: 32000 }, { cost: [], time: { released: 1797206400000 } }), true);
   assert.equal(hasDeclaredLimit({ context: 200000, output: 32000, input: 180000 }), true);
   assert.equal(hasDeclaredLimit({ context: 128000, output: 32000 }), true);
   assert.equal(hasDeclaredLimit({ context: 200000, output: 16000 }), true);
@@ -115,6 +118,8 @@ check("resolveLimit input over context, pirten fallback 250K, non-pirten null", 
   assert.deepEqual(resolveLimit({ context: 128000, output: 32000 }, true), { value: 128000, source: "context" });
   assert.deepEqual(resolveLimit({ context: 200000, output: 32000 }, true), { value: PIRTEN_DEFAULT_LIMIT, source: "pirten-default" });
   assert.equal(resolveLimit({ context: 200000, output: 32000 }, false), null);
+  assert.equal(resolveLimit({ context: 200000, output: 32000 }, false, { cost: [], time: { released: 0 } }), null);
+  assert.deepEqual(resolveLimit({ context: 200000, output: 32000 }, false, { cost: [{ input: 0, output: 0 }] }), { value: 200000, source: "context" });
   assert.equal(resolveLimit(undefined, false), null);
 });
 

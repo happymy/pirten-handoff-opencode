@@ -243,8 +243,9 @@ function progressTitle(title, { assistants, questions }, tokens, status) {
 
 /**
  * OpenCode 2.6.7 fills every model without an explicit limit with
- * Model.Info.default = { context: 200000, output: 32000 } (no input).
- * A runtime limit identical to that fill means the model declared no limit.
+ * Model.Info.default = { context: 200000, output: 32000 } (no input), but catalog models
+ * (e.g. opencode/deepseek-v4.1-flash-free) can declare the same values.
+ * The fill has empty cost and time.released 0; catalog models carry cost/release metadata.
  */
 export const OPENCODE_DEFAULT_LIMIT = { context: 200000, output: 32000 };
 
@@ -252,7 +253,7 @@ function positiveNumber(value) {
   return Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
-function hasDeclaredLimit(limit) {
+function hasDeclaredLimit(limit, model) {
   if (!limit || typeof limit !== "object") return false;
   const input = positiveNumber(limit.input);
   const context = positiveNumber(limit.context);
@@ -260,12 +261,12 @@ function hasDeclaredLimit(limit) {
   if (input !== undefined) return true;
   if (context !== undefined && context !== OPENCODE_DEFAULT_LIMIT.context) return true;
   if (output !== undefined && output !== OPENCODE_DEFAULT_LIMIT.output) return true;
-  return false;
+  return Boolean(model && (model.cost?.length > 0 || positiveNumber(model.time?.released) !== undefined));
 }
 
 /** Prefer model.limit.input, never above model.limit.context; pirten falls back to 250K. */
-function resolveLimit(limit, pirten) {
-  if (hasDeclaredLimit(limit)) {
+function resolveLimit(limit, pirten, model) {
+  if (hasDeclaredLimit(limit, model)) {
     const input = positiveNumber(limit.input) ?? Infinity;
     const context = positiveNumber(limit.context) ?? Infinity;
     const value = Math.min(input, context);
@@ -830,7 +831,7 @@ export function createPlugin(ctx) {
           const pirten = await pirtenProvider(model.providerID);
           if (pirten === undefined || (!pirten && !fill.totalTokens)) return;
           const modelInfo = await getModelInfo(model.providerID, model.id);
-          const limit = resolveLimit(modelInfo?.limit, pirten);
+          const limit = resolveLimit(modelInfo?.limit, pirten, modelInfo);
           if (!limit) {
             const onceKey = `${sessionID}:${model.providerID}/${model.id}`;
             if (!noLimitLogged.has(onceKey)) {
