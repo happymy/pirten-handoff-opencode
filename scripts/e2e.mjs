@@ -227,6 +227,22 @@ async function runTriggerMode() {
     assert(createdSessions.length === 1, "only one handoff session is created", createdSessions.map((s) => s.id));
   }
 
+  {
+    console.log("case pirten peak delivered but execution failed");
+    const mark = readLog().length;
+    const { sid } = await createCase({ providerID: "pirten-mock", modelID: "mock-pirten-nolimit", text: "mock fail peak", title: "peak failure" });
+    const history = await waitIdle(sid, 15000, 2);
+    assert(history.at(-1)?.outcome === "failed", "peak execution actually failed");
+    assert(history.filter((m) => messageMetadata(m).source === "pirten-handoff-trigger").length === 1, "peak delivered only once");
+    const until = Date.now() + 12000;
+    while (Date.now() < until && !(await sessionInfo(sid)).title.includes("手动继续")) await sleep(200);
+    const title = (await sessionInfo(sid)).title;
+    assert(/手动继续.*提问 2\/2/.test(title), "failed execution shows delivered count and manual continuation", title);
+    const logs = pluginLogsSince(mark).filter((l) => l.context?.sessionID === sid);
+    assert(!logs.some((l) => ["handoff_warmup_queued", "old_session_interrupted", "handoff_session_created"].includes(l.message)), "failure leaves the original session paused");
+    assert(fs.readFileSync(handoffPath, "utf8").includes("MOCK-SUMMARY"), "failed execution keeps the checkpoint");
+  }
+
   // 3. pirten input > context: cap at context
   {
     console.log("case pirten inverse (input>context)");
@@ -371,6 +387,14 @@ async function runRestartMode() {
   assert((await sessionInfo(sid)).title === "[已交接] case low", "terminal title survives restart");
   const after = (await listSessions()).filter((s) => s.title.endsWith("接棒：case low"));
   assert(after.length === 1 && after[0].id === continuations[0].id, "restart keeps the same single continuation");
+
+  const stalled = sessions.find((s) => s.title.endsWith("] peak failure"));
+  assert(stalled?.title.includes("手动继续"), "restart retains the paused peak");
+  await followUp(stalled.id, "resume interrupted task");
+  const logs = (await waitForLog(mark, (l) => l.context?.sessionID === stalled.id && l.message === "handoff_complete"))
+    .filter((l) => l.context?.sessionID === stalled.id);
+  assert(!logs.some((l) => l.message === "handoff_trigger_queued"), "manual continuation does not repeat the peak prompt");
+  assert((await sessionInfo(stalled.id)).title === "[已交接] peak failure", "manual continuation finishes the pending handoff after restart");
 }
 
 await sleep(500);

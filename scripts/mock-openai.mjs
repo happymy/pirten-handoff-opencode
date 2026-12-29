@@ -104,6 +104,12 @@ const server = http.createServer(async (req, res) => {
   const usage = usageFor(body);
   log({ model: body.model, stream: !!body.stream, summary: isSummaryRequest(body), usage });
 
+  if (lastUserText(body).includes("[pirten-handoff]") && body.messages.some((m) => m.role === "user" && JSON.stringify(m.content).includes("mock fail peak"))) {
+    res.writeHead(400, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { type: "invalid_request_error", message: "Mock peak failure" } }));
+    return;
+  }
+
   if (body.model === "mock-pirten-overflow" && !lastUserText(body).startsWith("请阅读项目根目录")) {
     res.writeHead(400, { "content-type": "application/json" });
     res.end(JSON.stringify({ error: { type: "invalid_request_error", message: "This session is approaching the context limit of 250K. Start a new session to continue. Completed turns will still count toward your pass rate." } }));

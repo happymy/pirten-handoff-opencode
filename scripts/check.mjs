@@ -1,5 +1,6 @@
 // Unit self-check for the pure helpers exported by ../index.js (no test framework).
 import assert from "node:assert/strict";
+import { mock } from "node:test";
 import { EventEmitter, on, once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -460,7 +461,7 @@ async function withHandoff(run) {
   const state = {
     title: "[交接中 · 助手 78/100 · 提问 1/2 · 105] fixture",
     messages, calls, model, file: path.join(directory, "HANDOFF.md"),
-    emit: (type = "session.step.ended") => events.emit("event", { type, location, data: { sessionID } }),
+    emit: (type = "session.step.ended", data) => events.emit("event", { type, location, data: { sessionID, ...data } }),
     signal: (name) => events.emit(name),
     wait: (name) => once(events, name, { signal: AbortSignal.timeout(3000) }),
     marker: () => markers.get(`handoff/${sessionID}`),
@@ -493,6 +494,195 @@ async function withHandoff(run) {
     await rm(directory, { recursive: true, force: true });
   }
 }
+
+async function withPeak(run, duringSend, assistants = 15) {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    await withHandoff(async (s, session) => {
+      s.messages.splice(1, 79 - assistants);
+      s.messages.at(-1).tokens = { total: 180_000 };
+      const queued = s.wait("queued");
+      const prompt = session.prompt;
+      session.prompt = async (input) => {
+        prompt(input);
+        if (input.sessionID !== "original" || s.trigger) return;
+        s.trigger = { ...question(input.text), id: "peak", metadata: input.metadata };
+        await duringSend?.(s);
+        s.signal("queued");
+        return { id: "peak" };
+      };
+      s.tick = async (ms) => { mock.timers.tick(ms); await new Promise(setImmediate); };
+      s.emit();
+      await queued;
+      await new Promise(setImmediate);
+      await run(s, session);
+    });
+  } finally {
+    mock.timers.reset();
+  }
+}
+
+await checkAsync("idle during peak admission never queues a duplicate", () => withPeak(async (s) => {
+  assert.deepEqual(s.calls, ["generate", "prompt"]);
+  assert.match(s.title, /提问 1\/2/);
+}, async (s) => {
+  s.emit("session.idle");
+  await new Promise(setImmediate);
+}));
+
+await checkAsync("unresolved prompt admission does not hold the timeout lock", () => withPeak(async (s) => {
+  await s.tick(10_000);
+  assert.match(s.title, /手动继续.*提问 1\/2/);
+  assert.deepEqual(s.calls, ["generate", "prompt"]);
+}, (s) => {
+  s.signal("queued");
+  return new Promise(() => {});
+}));
+
+await checkAsync("a pending peak cannot block the 79th reply", () => withPeak(async (s) => {
+  s.messages.push({ ...reply, model: s.model });
+  s.emit();
+  await s.tick(0);
+  assert.equal(s.title, "[已交接] fixture");
+  assert.deepEqual(s.calls, ["generate", "prompt", "interrupt", "接棒：fixture", "prompt"]);
+}, undefined, 78));
+
+await checkAsync("stalled peak stays at 1/2, signals manual continuation at 10s and accepts late progress", () => withPeak(async (s) => {
+  s.emit("session.idle");
+  await s.tick(9_999);
+  assert.doesNotMatch(s.title, /手动继续/);
+  await s.tick(1);
+  assert.match(s.title, /手动继续.*提问 1\/2/);
+  assert.equal(await readFile(s.file, "utf8"), "# Summary\n");
+  assert.deepEqual(s.calls, ["generate", "prompt"]);
+  s.messages.push(question("继续"), { ...reply, model: s.model });
+  const done = s.wait("done");
+  s.emit();
+  await done;
+  assert.equal(s.title, "[已交接] fixture");
+  assert.deepEqual(s.calls, ["generate", "prompt", "interrupt", "接棒：fixture", "prompt"]);
+}));
+
+await checkAsync("delivered peak with no reply updates progress but cannot start warmups", () => withPeak(async (s) => {
+  s.messages.push(s.trigger);
+  s.emit("session.idle");
+  await s.tick(0);
+  assert.match(s.title, /提问 2\/2/);
+  await s.tick(10_000);
+  assert.match(s.title, /手动继续.*提问 2\/2/);
+  assert.deepEqual(s.calls, ["generate", "prompt"]);
+}, undefined, 12));
+
+await checkAsync("10s check recovers a missed step event exactly once", () => withPeak(async (s) => {
+  s.messages.push(s.trigger, { ...reply, model: s.model }, { type: "idle", outcome: "succeeded" });
+  await s.tick(10_000);
+  assert.equal(s.title, "[已交接] fixture");
+  s.emit("session.idle");
+  s.emit();
+  await s.tick(10_000);
+  assert.equal(s.title, "[已交接] fixture");
+  assert.deepEqual(s.calls, ["generate", "prompt", "interrupt", "接棒：fixture", "prompt"]);
+}));
+
+await checkAsync("slow peak response is not interrupted or flagged as stalled", () => withPeak(async (s) => {
+  const active = { type: "assistant", model: s.model, time: { created: 1 }, content: [] };
+  s.messages.push(s.trigger, active);
+  await s.tick(10_000);
+  assert.doesNotMatch(s.title, /手动继续/);
+  assert.deepEqual(s.calls, ["generate", "prompt"]);
+  Object.assign(active, reply, { time: { created: 1, completed: 2 } });
+  const done = s.wait("done");
+  s.emit();
+  await done;
+  assert.equal(s.title, "[已交接] fixture");
+}));
+
+await checkAsync("idle alone recovers a valid reply delivered after the 10s check", () => withPeak(async (s) => {
+  await s.tick(10_000);
+  assert.match(s.title, /手动继续/);
+  s.messages.push(s.trigger, { ...reply, model: s.model }, { type: "idle", outcome: "succeeded" });
+  s.emit("session.idle");
+  await s.tick(0);
+  assert.equal(s.title, "[已交接] fixture");
+  assert.deepEqual(s.calls, ["generate", "prompt", "interrupt", "接棒：fixture", "prompt"]);
+}));
+
+await checkAsync("stale session busy time does not strand a completed peak reply", () => withPeak(async (s, session) => {
+  const original = session.get;
+  session.get = () => ({ ...original(), time: { busy: 100, idle: 0 } });
+  s.messages.push(s.trigger, { ...reply, model: s.model }, { type: "idle", outcome: "succeeded" });
+  const done = s.wait("done");
+  s.emit("session.idle");
+  await done;
+  assert.equal(s.title, "[已交接] fixture");
+  assert.deepEqual(s.calls, ["generate", "prompt", "interrupt", "接棒：fixture", "prompt"]);
+}));
+
+await checkAsync("expired peak rechecks itself until a late reply arrives", () => withPeak(async (s) => {
+  s.emit("session.idle");
+  await s.tick(10_000);
+  assert.match(s.title, /手动继续/);
+  s.messages.push(s.trigger, { ...reply, model: s.model }, { type: "idle", outcome: "succeeded" });
+  const done = s.wait("done");
+  await s.tick(10_000);
+  await done;
+  assert.equal(s.title, "[已交接] fixture");
+  assert.deepEqual(s.calls, ["generate", "prompt", "interrupt", "接棒：fixture", "prompt"]);
+  await s.tick(30_000);
+  assert.deepEqual(s.calls, ["generate", "prompt", "interrupt", "接棒：fixture", "prompt"]);
+}));
+
+await checkAsync("context rejection of a delivered peak cannot stand in for a reply", () => withPeak(async (s) => {
+  const error = { message: "This session is approaching the context limit of 250K" };
+  s.messages.push(s.trigger, { type: "assistant", model: s.model, error }, { type: "idle", outcome: "failed" });
+  s.emit("session.execution.failed", { error });
+  await s.tick(10_000);
+  s.emit("session.idle");
+  await s.tick(0);
+  assert.deepEqual(s.calls, ["generate", "prompt"]);
+  assert.match(s.title, /手动继续.*提问 2\/2/);
+  assert.equal(await readFile(s.file, "utf8"), "# Summary\n");
+}));
+
+for (const phase of ["update", "create"]) {
+  await checkAsync(`user stop during ${phase} prevents continuation prompt`, () => withPeak(async (s, session) => {
+    const original = session[phase];
+    session[phase] = async (input) => {
+      const result = original(input);
+      if (phase === "create" || input.title.startsWith("[交接中")) {
+        s.emit("session.execution.interrupted", { reason: "user" });
+        await new Promise(setImmediate);
+      }
+      return result;
+    };
+    s.messages.push(s.trigger, { ...reply, model: s.model });
+    s.emit();
+    await s.tick(0);
+    s.emit("session.idle");
+    s.emit();
+    await s.tick(10_000);
+    const expected = ["generate", "prompt", "interrupt"];
+    if (phase === "create") expected.push("接棒：fixture");
+    assert.deepEqual(s.calls, expected);
+    assert.match(s.title, /^\[待交接/);
+  }));
+}
+
+await checkAsync("manual stop during peak delivery blocks stale events and the timeout", () => withPeak(async (s) => {
+  s.messages.push(s.trigger, { ...reply, model: s.model });
+  s.emit();
+  s.emit("session.idle");
+  await s.tick(10_000);
+  assert.doesNotMatch(s.title, /手动继续/);
+  assert.deepEqual(s.calls, ["generate", "prompt"]);
+  s.messages.push(question("继续"), { ...reply, model: s.model });
+  s.emit();
+  await s.tick(0);
+  assert.equal(s.title, "[已交接] fixture");
+}, async (s) => {
+  s.emit("session.execution.interrupted", { reason: "user" });
+  await new Promise(setImmediate);
+}));
 
 for (const failure of ["create", "write", "prompt"]) {
   await checkAsync(`${failure} failure stays pending across duplicate events and new input`, () => withHandoff(async (s, session) => {

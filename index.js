@@ -16,6 +16,7 @@ const LOCAL_ONLY_TOKENS = 200_000;
 const SKILL_MARKER = "[pirten-handoff:session-handoff]";
 const TRIGGER_SOURCE = `${SERVICE}-trigger`;
 const WARMUP_SOURCE = `${SERVICE}-warmup`;
+const PROMPT_CHECK_MS = 10_000;
 const WARMUP_PROMPTS = [
   "只执行一个只读检查：查看当前项目根目录的文件名，然后简短报告。不要修改文件。",
   "只执行一个只读检查：运行 git status --short --branch，然后简短报告。不要修改文件。",
@@ -218,7 +219,7 @@ function conversationCounts(messages) {
 }
 
 function taskTitle(title) {
-  const task = title?.replace(/^\[(?:(?:待交接|交接中) · )?助手 \d+\/\d+ · 提问 \d+\/2 · [^\]]+\] /, "");
+  const task = title?.replace(/^\[(?:(?:待交接(?:，请手动继续)?|交接中) · )?助手 \d+\/\d+ · 提问 \d+\/2 · [^\]]+\] /, "");
   return task?.trim() ? task.replace(/^(?:接棒：){2,}/, "接棒：") : "未命名会话";
 }
 
@@ -356,9 +357,48 @@ export function createPlugin(ctx) {
       const busy = new Set();
       const recheck = new Map();
       const waiting = new Map();
+      const promptChecks = new Map();
+      const awaitingChecks = new Map();
       const highUsage = new Set();
       const noLimitLogged = new Set();
       const excluded = new Set(options.excludedProviderIDs.map((id) => id.toLowerCase()));
+
+      function clearAwaitingCheck(sessionID) {
+        clearTimeout(awaitingChecks.get(sessionID));
+        awaitingChecks.delete(sessionID);
+      }
+
+      function clearPromptCheck(sessionID) {
+        clearTimeout(promptChecks.get(sessionID));
+        promptChecks.delete(sessionID);
+        clearAwaitingCheck(sessionID);
+      }
+
+      function watchAwaiting(sessionID) {
+        if (awaitingChecks.has(sessionID)) return;
+        const timer = setTimeout(() => {
+          awaitingChecks.delete(sessionID);
+          void checkSession(sessionID);
+        }, PROMPT_CHECK_MS);
+        timer.unref?.();
+        awaitingChecks.set(sessionID, timer);
+      }
+
+      async function sendWatchedPrompt(sessionID, text, peak, progress) {
+        clearPromptCheck(sessionID);
+        const timer = setTimeout(() => {
+          promptChecks.delete(sessionID);
+          void checkSession(sessionID);
+        }, PROMPT_CHECK_MS);
+        timer.unref?.();
+        promptChecks.set(sessionID, timer);
+        try {
+          await context.session.prompt({ sessionID, text, metadata: { source: peak ? TRIGGER_SOURCE : WARMUP_SOURCE }, resume: true });
+          log("INFO", peak ? "handoff_trigger_queued" : "handoff_warmup_queued", { sessionID, ...progress });
+        } catch (error) {
+          log("WARN", peak ? "handoff_notice_failed" : "handoff_warmup_failed", { sessionID, error: safeError(error) });
+        }
+      }
 
       async function getModelInfo(providerID, modelID) {
         try {
@@ -475,7 +515,7 @@ export function createPlugin(ctx) {
 
       const promptHook = await context.session.hook("prompt", async ({ sessionID, prompt, metadata }) => {
         const text = prompt?.text?.trim();
-        if (!sessionID || !text || metadata?.source === SERVICE || metadata?.source === WARMUP_SOURCE) return;
+        if (!sessionID || !text || [SERVICE, TRIGGER_SOURCE, WARMUP_SOURCE].includes(metadata?.source)) return;
         let messages;
         try {
           messages = await context.session.context({ sessionID });
@@ -505,6 +545,7 @@ export function createPlugin(ctx) {
         const startedAt = Date.now();
         const oldTitle = redact(taskTitle(sessionInfo?.title));
         const canSwitch = reason !== "turns" && counts.eligible;
+        const cancelled = () => controller.signal.aborted || recheck.get(sessionID)?.stopped;
         async function failed(newSessionID) {
           if (!canSwitch) return context.storage.remove(key);
           await showProgress(sessionID, { title: oldTitle }, counts, totalTokens, "待交接");
@@ -534,7 +575,7 @@ export function createPlugin(ctx) {
           const status = beforeInterrupt && !newInput ? "deferred" : "settling";
           await context.storage.set(key, { status, reason });
           await showProgress(sessionID, { title: oldTitle }, current, fill?.totalTokens ?? 0, "待交接");
-          if (!recheck.has(sessionID)) recheck.set(sessionID, false);
+          if (!recheck.has(sessionID)) recheck.set(sessionID, {});
           log("INFO", "handoff_waiting_for_activity", { sessionID, status, ...current });
           return true;
         }
@@ -568,6 +609,7 @@ export function createPlugin(ctx) {
         const targetDir = sessionInfo?.location?.directory || directory;
         if (canSwitch && existing?.status !== "settling") {
           if (await changedDuringSwitch(true)) return;
+          if (cancelled()) return failed();
           try {
             const result = await context.session.interrupt({ sessionID, resume: false });
             log("INFO", "old_session_interrupted", { sessionID, interrupted: result?.interrupted === true });
@@ -640,41 +682,31 @@ export function createPlugin(ctx) {
             handoffSource: source,
             model: `${model.providerID}/${model.id}`,
           };
+          delete marker.awaiting;
           await context.storage.set(key, marker);
           await showProgress(sessionID, sessionInfo, counts, totalTokens, status !== "snapshot" && "待交接");
-          if (status === "priming" && counts.questions < MIN_QUESTIONS && (existing?.triggerCount ?? 0) < MIN_QUESTIONS) {
-            try {
-              const triggerCount = (existing?.triggerCount ?? 0) + 1;
-              await context.storage.set(key, { ...marker, triggerCount });
-              await context.session.prompt({
-                sessionID,
-                text: `[${SERVICE}] 已到达上下文峰值，请继续当前任务并简短报告一个只读检查结果。`,
-                metadata: { source: TRIGGER_SOURCE },
-                resume: true,
-              });
-              log("INFO", "handoff_trigger_queued", { sessionID, triggerCount });
-            } catch (error) {
-              log("WARN", "handoff_notice_failed", { sessionID, error: safeError(error) });
-            }
-          } else if (status === "warming" && counts.assistants < MIN_ASSISTANTS) {
+          if (status === "priming" || status === "warming") {
+            const peak = status === "priming";
+            if (peak && marker.triggerCount) return;
             const index = existing?.warmupIndex ?? 0;
-            const text = WARMUP_PROMPTS[index];
+            const text = peak ? `[${SERVICE}] 已到达上下文峰值，请继续当前任务并简短报告一个只读检查结果。` : WARMUP_PROMPTS[index];
             if (!text) {
               log("ERROR", "handoff_warmup_exhausted", { sessionID, ...counts });
               return;
             }
-            try {
-              await context.storage.set(key, { ...marker, warmupIndex: index + 1 });
-              await context.session.prompt({ sessionID, text, metadata: { source: WARMUP_SOURCE }, resume: true });
-              log("INFO", "handoff_warmup_queued", { sessionID, warmupIndex: index + 1, assistants: counts.assistants });
-            } catch (error) {
-              log("WARN", "handoff_warmup_failed", { sessionID, error: safeError(error) });
-            }
+            const progress = peak ? { triggerCount: 1 } : { warmupIndex: index + 1 };
+            // Admission is asynchronous. A duplicate idle event is not a reply to this prompt.
+            const awaiting = { from: messages.length, assistants: counts.assistants };
+            await context.storage.set(key, { ...marker, ...progress, awaiting });
+            if (cancelled()) return;
+            // Keep the per-session lock available for the timeout even if admission hangs.
+            void sendWatchedPrompt(sessionID, text, peak, { ...progress, assistants: counts.assistants });
           }
           log("INFO", `handoff_${status}`, { sessionID, reason, ...counts, handoffSource: source });
           return;
         }
 
+        if (cancelled()) return failed();
         highUsage.delete(sessionID);
         const baseTitle = oldTitle.replace(/^\[已交接\]\s*/, "");
         let newSessionID;
@@ -691,6 +723,7 @@ export function createPlugin(ctx) {
           });
           newSessionID = created?.id;
           if (!newSessionID) throw new Error("session.create returned no id");
+          if (cancelled()) return failed(newSessionID);
           await context.session.prompt({ sessionID: newSessionID, text: HANDOFF_PROMPT });
           log("INFO", "handoff_session_created", {
             sessionID,
@@ -750,9 +783,11 @@ export function createPlugin(ctx) {
         });
       }
 
-      async function checkSession(sessionID, rejected = false) {
+      async function checkSession(sessionID, { rejected = false, stopped = false } = {}) {
+        if (controller.signal.aborted) return;
         if (busy.has(sessionID)) {
-          recheck.set(sessionID, rejected || recheck.get(sessionID) === true);
+          const queued = recheck.get(sessionID);
+          recheck.set(sessionID, { rejected: rejected || queued?.rejected, stopped: stopped || queued?.stopped });
           return;
         }
         busy.add(sessionID);
@@ -812,6 +847,32 @@ export function createPlugin(ctx) {
               reason = handoffReason(messages, fill.totalTokens, ratio, options.threshold, counts.assistants) ?? reason;
             }
             const last = messages.at(-1);
+            const awaiting = existing?.awaiting;
+            if (awaiting) {
+              const key = handoffKey(sessionID);
+              if (stopped || recheck.get(sessionID)?.stopped || (messages.length > awaiting.from && last?.outcome === "interrupted")) {
+                clearPromptCheck(sessionID);
+                await context.storage.set(key, { ...existing, awaiting: { ...awaiting, paused: true, from: messages.length } });
+                return;
+              }
+              const input = messages.slice(awaiting.from).filter((m) => m.type === "user").at(-1);
+              if (awaiting.paused && (!input || [TRIGGER_SOURCE, WARMUP_SOURCE, SERVICE].includes(input.metadata?.source))) return;
+              const replied = input && counts.assistants > awaiting.assistants &&
+                conversationCounts(messages.slice(messages.lastIndexOf(input) + 1)).assistants > 0;
+              const expired = !promptChecks.has(sessionID);
+              const active = hasActiveTool(messages) || unfinishedStep(messages) ||
+                (!replied && expired && sessionInfo?.time?.busy > (sessionInfo?.time?.idle ?? 0));
+              if (counts.assistants < ASSISTANT_HANDOFF && (!replied || active)) {
+                if (overflow && existing.reason !== reason) await context.storage.set(key, { ...existing, reason });
+                if (active || expired) waiting.set(sessionID, reason);
+                const stalled = !active && (expired || reason === "context_limit" || last?.outcome === "failed");
+                await showProgress(sessionID, sessionInfo, counts, fill.totalTokens, stalled ? "待交接，请手动继续" : "待交接");
+                if (expired) watchAwaiting(sessionID);
+                return;
+              }
+              clearPromptCheck(sessionID);
+            }
+            if (stopped || controller.signal.aborted) return;
             if (reason && (hasActiveTool(messages) || (existing?.status === "settling" &&
                 (unfinishedStep(messages) || last?.type === "user" || last?.finish === "tool-calls")))) {
               waiting.set(sessionID, reason);
@@ -839,7 +900,7 @@ export function createPlugin(ctx) {
               ratio,
               limit,
             });
-          } else if (ratio >= options.threshold) {
+          } else if (!stopped && ratio >= options.threshold) {
             await triggerCompact({ sessionID, model, ratio, limit });
           }
         } catch (error) {
@@ -864,10 +925,11 @@ export function createPlugin(ctx) {
             const rejected = (event.type === "session.step.failed" || event.type === "session.execution.failed" ||
               event.type === "session.retry.scheduled") && isContextLimitError(event.data.error);
             const toolEnded = event.type === "session.tool.success" || event.type === "session.tool.failed";
-            if (rejected || event.type === "session.step.ended" || event.type === "session.step.failed" ||
+            const stopped = event.type === "session.execution.interrupted" && event.data.reason === "user";
+            if (rejected || stopped || event.type === "session.step.ended" || event.type === "session.step.failed" ||
                 (toolEnded && (waiting.has(sessionID) || busy.has(sessionID))) ||
-                (event.type === "session.idle" && (waiting.has(sessionID) || busy.has(sessionID)))) {
-              void checkSession(sessionID, rejected);
+                (event.type === "session.idle" && (promptChecks.has(sessionID) || awaitingChecks.has(sessionID) || waiting.has(sessionID) || busy.has(sessionID)))) {
+              void checkSession(sessionID, { rejected, stopped });
             } else if (event.type === "session.compaction.ended" || event.type === "session.compaction.failed") {
               void clearPendingCompaction(sessionID, event.type).catch((error) => {
                 log("ERROR", "compact_reset_failed", { sessionID, error: safeError(error) });
@@ -891,6 +953,10 @@ export function createPlugin(ctx) {
 
       return () => {
         controller.abort();
+        for (const timer of promptChecks.values()) clearTimeout(timer);
+        promptChecks.clear();
+        for (const timer of awaitingChecks.values()) clearTimeout(timer);
+        awaitingChecks.clear();
         void loop.catch(() => {});
         skillHook.dispose();
         promptHook.dispose();
