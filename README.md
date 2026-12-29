@@ -2,12 +2,14 @@
 
 OpenCode V2 全局插件：Pirten 从首轮自动加载 `session-handoff`，在接近会话上限时自动交接。其他 provider 沿用原有的比例压缩逻辑。
 
+> **安装前提**：使用前请先安装官方的 `session-handoff` skill，确保 `~/.agents/skills/session-handoff/SKILL.md` 存在。插件会读取该文件并注入 Pirten 请求；缺失时只会注入精简规则，无法加载官方完整规则。
+
 - **78 次快照**：助手回复和工具调用合计达到 **78 次**，单独命中时只保存一次 `HANDOFF.md`，继续当前任务。
 - **79 次助手回复**：以 **100 次**为上限，第 **79** 次有效助手回复完成时自动接棒，预留 21 次余量。同一条回复中的工具不额外计数。即使只有一条提问、上下文用量很低或未返回，仍会交接。
 - **提前交接**：在第 79 次回复之前，上下文达到 **180,000 tokens**、模型上限的 **80%**（可调）或收到服务端上下文拒绝时，仍按 **助手回复 ≥15 且计入的提问 ≥2** 判定能否自动接棒。
 - **自动接棒**：等待当前工具结束，中断旧执行，更新交接单，用原模型、变体、Agent 和目录新建 `接棒：<原标题>` 并发送固定句。发送成功后将旧会话改名为 `[已交接] <原标题>`。
 - **服务端已拒绝请求**：能从 OpenCode 事件识别 `This session is approaching the context limit of 250K` 等错误时，即使没有返回用量也触发。直接用本地记录恢复，避免把同一份超长上下文再发给模型。普通限流和一般 400 错误不触发此分支。
-- **非 pirten**：入队一次 `session.compact`；`compaction.ended` 或 `compaction.failed` 后清除 pending 标记，可再次触发。
+- **非 pirten**：不交接、不注入规则、不写 `HANDOFF.md`、不改标题；仅当最近一条 assistant 消息的模型显式声明了 limit（`limit.input` 或 `limit.context`）且 `用量 / 上限 >= threshold` 时，在步骤事件检查时入队一次 `session.compact`（用户主动停止的当次事件不触发）。`compaction.ended` 或 `compaction.failed` 后清除 pending 标记，可再次触发。
 
 固定句：`请阅读项目根目录的 HANDOFF.md，核对当前代码与进度后继续未完成任务。`
 
