@@ -13,6 +13,7 @@ const MIN_QUESTIONS = 2;
 const WARN_TOKENS = 160_000;
 const TOKEN_LIMIT = 180_000;
 const LOCAL_ONLY_TOKENS = 200_000;
+const GENERATE_TIMEOUT_MS = 30_000;
 const SKILL_MARKER = "[pirten-handoff:session-handoff]";
 const TRIGGER_SOURCE = `${SERVICE}-trigger`;
 const WARMUP_SOURCE = `${SERVICE}-warmup`;
@@ -71,7 +72,7 @@ async function loadInstructions() {
     SKILL_MARKER, "当前 Pirten 会话强制遵守 session-handoff，规则已注入，无需重复调用技能。",
     rules,
     `交接由插件执行，次数以本段为准。助手回复和工具调用合计达到 ${TURN_LIMIT} 次时仅保存 HANDOFF.md 快照，继续当前任务。助手回复上限为 ${ASSISTANT_LIMIT} 次，达到 ${ASSISTANT_HANDOFF} 次即自动接棒，不等待更多提问，同一条回复中的工具不另计。更早遇到上下文达到 ${TOKEN_LIMIT} tokens、比例阈值或服务端拒绝时，仍需助手回复至少 ${MIN_ASSISTANTS} 次且提问至少 ${MIN_QUESTIONS} 轮才自动接棒。插件会等待当前工具结束。不得凑轮次、重复写入或自行新建会话。`,
-    "禁止创建、调用或继续使用任何子代理、子会话，不得通过 ownWork、团队工具或其他委派方式绕过。允许在当前会话内并行运行普通工具和命令。",
+    "允许用户开启多个相互独立的顶层会话，也允许在当前会话内并行运行普通工具和命令；但禁止创建、调用或继续使用任何子代理、子会话，不得通过 ownWork、团队工具或其他委派方式绕过。",
     "禁止读取 OpenCode 配置文件。",
   ].join("\n\n");
 }
@@ -87,6 +88,17 @@ function log(level, message, context) {
   const line = JSON.stringify(entry);
   if (level === "ERROR") console.error(line);
   else console.log(line);
+}
+
+function withTimeout(promise, ms) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("timeout")), ms);
+      timer.unref?.();
+    }),
+  ]).finally(() => clearTimeout(timer));
 }
 
 function redact(text) {
@@ -290,7 +302,7 @@ function fallbackHandoff({ sessionID, title, providerID, modelID, totalTokens, l
   return [
     "# HANDOFF",
     "",
-    reason === "context_limit" ? "> 服务端已报告上下文上限，以下为本地恢复记录。" : "> 未能生成模型摘要，以下为本地恢复记录。",
+    reason === "context_limit" ? "> 服务端已报告上下文上限，以下为本地恢复记录。" : "> 以下为本地恢复记录（高上下文直接本地生成或未生成模型摘要）。",
     "",
     `- 原会话: ${sessionID}`,
     `- 模型: ${providerID}/${modelID}`,
@@ -624,9 +636,13 @@ export function createPlugin(ctx) {
         let source = existing?.handoffSource;
         if (!continuing) {
           let content;
-          if (reason !== "context_limit" && totalTokens < LOCAL_ONLY_TOKENS) {
+          if (reason !== "context_limit" && totalTokens < LOCAL_ONLY_TOKENS &&
+              !(canSwitch && (reason === "tokens" || reason === "ratio"))) {
             try {
-              const generated = await context.session.generate({ sessionID, prompt: HANDOFF_GENERATION_PROMPT });
+              const generated = await withTimeout(
+                context.session.generate({ sessionID, prompt: HANDOFF_GENERATION_PROMPT }),
+                GENERATE_TIMEOUT_MS,
+              );
               content = redact(stripCodeFence(generated?.text));
             } catch {
               log("WARN", "handoff_generate_failed", { sessionID });
@@ -981,4 +997,5 @@ export const __test = {
   resolveLimit,
   stripCodeFence,
   fallbackHandoff,
+  withTimeout,
 };

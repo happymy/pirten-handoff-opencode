@@ -20,6 +20,7 @@ const {
   resolveLimit,
   stripCodeFence,
   fallbackHandoff,
+  withTimeout,
 } = __test;
 
 let passed = 0;
@@ -425,6 +426,7 @@ async function checkSnapshotUpgrade(trigger) {
     await hook({ model, system });
     assert.equal(system.length, 1);
     assert.ok(system[0].text.includes("session-handoff"));
+    assert.ok(system[0].text.includes("允许用户开启多个相互独立的顶层会话"));
     assert.ok(system[0].text.includes("禁止创建、调用或继续使用任何子代理、子会话"));
     await firstSave;
     assert.equal(await readFile(path.join(directory, "HANDOFF.md"), "utf8"), "# Test summary\n");
@@ -435,12 +437,16 @@ async function checkSnapshotUpgrade(trigger) {
     escalate();
     await done;
     const expected = trigger === "tokens" ? "助手 39/100 · 提问 2/2 · 180K" : `助手 79/100 · 提问 ${trigger === "assistants" ? 1 : 2}/2 · 用量未知`;
-    assert.equal(titleAtSummary, `[交接中 · ${expected}] fixture`, "show the triggering count before waiting for the summary");
+    const tokenTrigger = trigger === "tokens";
+    if (tokenTrigger) assert.ok(titles.includes(`[交接中 · ${expected}] fixture`), "show the triggering count before switching");
+    else assert.equal(titleAtSummary, `[交接中 · ${expected}] fixture`, "show the triggering count before waiting for the summary");
     assert.equal(titles.at(-1), "[已交接] fixture");
-    assert.deepEqual(summaries, [0, 1], "save a snapshot first, then refresh it once after interrupting");
+    assert.deepEqual(summaries, tokenTrigger ? [0] : [0, 1], "save a snapshot first, then refresh it once after interrupting unless already at the token limit");
     assert.deepEqual(interruptions, [{ sessionID, resume: false }]);
     assert.deepEqual(prompts, [{ sessionID: "next", text: HANDOFF_PROMPT }]);
-    assert.equal(await readFile(path.join(directory, "HANDOFF.md"), "utf8"), "# Test summary\n");
+    const handoffText = await readFile(path.join(directory, "HANDOFF.md"), "utf8");
+    if (tokenTrigger) assert.match(handoffText, /本地恢复记录/);
+    else assert.equal(handoffText, "# Test summary\n");
   } finally {
     dispose();
     await rm(directory, { recursive: true, force: true });
@@ -817,7 +823,7 @@ await checkAsync("a tool starting during lookup finishes before the sole interru
 }));
 
 await checkAsync("late completed work refreshes a 180K handoff even after usage drops", () => withHandoff(async (s, session) => {
-  s.messages.splice(1, 64, question("second request"));
+  s.messages.splice(s.messages.length - 1, 0, question("second request"));
   s.messages.at(-1).tokens = { total: 180_288 };
   session.generate = () => {
     const first = !s.calls.includes("generate");
@@ -834,6 +840,48 @@ await checkAsync("late completed work refreshes a 180K handoff even after usage 
   await done;
   assert.deepEqual(s.calls, ["interrupt", "generate", "generate", "接棒：fixture", "prompt"]);
   assert.equal(await readFile(s.file, "utf8"), "# Latest\n");
+}));
+
+await checkAsync("token-triggered handoff skips model summary and switches immediately", () => withHandoff(async (s) => {
+  s.messages.splice(0, s.messages.length,
+    question("one"), ...replies(15), question("two"),
+    { ...reply, id: "step", model: s.model, tokens: { total: 180_000 } });
+  const done = s.wait("done");
+  s.emit();
+  await done;
+  assert.deepEqual(s.calls, ["interrupt", "接棒：fixture", "prompt"]);
+  assert.match(await readFile(s.file, "utf8"), /本地恢复记录/);
+}));
+
+await checkAsync("withTimeout rejects after the deadline", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const pending = withTimeout(new Promise(() => {}), 30_000);
+    mock.timers.tick(30_000);
+    await assert.rejects(pending, /timeout/);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+await checkAsync("hung summary generation falls back after timeout", () => withHandoff(async (s, session) => {
+  let started;
+  const generating = new Promise((resolve) => { started = resolve; });
+  session.generate = () => { started(); return new Promise(() => {}); };
+  const done = s.wait("done");
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    s.emit();
+    await generating;
+    assert.deepEqual(s.calls, ["interrupt"]);
+    mock.timers.tick(30_000);
+    await done;
+    assert.equal(s.title, "[已交接] fixture");
+    assert.deepEqual(s.calls, ["interrupt", "接棒：fixture", "prompt"]);
+    assert.match(await readFile(s.file, "utf8"), /本地恢复记录/);
+  } finally {
+    mock.timers.reset();
+  }
 }));
 
 await checkAsync("successive handoffs keep a single continuation prefix", () => withHandoff(async (s) => {
