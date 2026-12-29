@@ -98,6 +98,17 @@ async function followUp(sid, text) {
   await api(`/api/session/${sid}/prompt`, { method: "POST", body: JSON.stringify({ text }) });
   return waitIdle(sid, 25000, minimumAssistants);
 }
+async function followUntilHandoff(sid, mark, max = 20) {
+  const complete = () => pluginLogsSince(mark).some((l) => l.message === "handoff_complete" && l.context?.sessionID === sid);
+  for (let i = 0; i < max; i += 1) {
+    if (complete()) break;
+    await followUp(sid, `continue task ${i + 1}`);
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && !complete()) await sleep(100);
+    if (complete()) break;
+  }
+  return pluginLogsSince(mark).filter((l) => l.context?.sessionID === sid);
+}
 
 async function sessionInfo(sid) {
   return (await api(`/api/session/${sid}`)).data || {};
@@ -186,32 +197,45 @@ async function runTriggerMode() {
       assistants: msgs.filter((message) => message.type === "assistant").length,
       tail: msgs.at(-1)?.type,
     });
-    const logs = await waitForLog(mark, (l) => l.context?.sessionID === sid && l.message === "handoff_complete", 5000);
-    assert(logs.some((l) => l.context?.sessionID === sid && l.message === "handoff_complete" && l.context.handoffSource === "fallback"), "200K uses local recovery without requesting a summary");
-    assert(logs.some((l) => l.context?.sessionID === sid && l.message === "handoff_session_created"), "200K recovery completes through automatic warmup");
+    const warming = await waitForLog(mark, (l) => l.context?.sessionID === sid && l.message === "handoff_warming", 5000);
+    assert(warming.some((l) => l.context?.sessionID === sid && l.message === "handoff_written" && l.context.source === "fallback"), "200K uses local recovery without requesting a summary");
+    const stopped = await waitForLog(mark, (l) => l.context?.sessionID === sid && l.message === "handoff_continue_stopped", 15000);
+    const auto = stopped.filter((l) => l.context?.sessionID === sid);
+    assert(auto.filter((l) => l.message === "handoff_warmup_queued").length === 1, "one automatic continue prompt instead of a read-only warmup loop", auto.map((l) => l.message));
+    assert(!auto.some((l) => l.message === "handoff_complete" || l.message === "old_session_interrupted" || l.message === "handoff_session_created"), "automatic prompts do not force a handoff");
+    assert((await sessionInfo(sid)).title.startsWith("[待交接"), "automatic prompt stop leaves the session deferred");
+    const logs = await followUntilHandoff(sid, mark, 16);
+    assert(logs.some((l) => l.context?.sessionID === sid && l.message === "handoff_complete" && l.context.handoffSource === "fallback"), "200K recovery completes after real follow-ups");
+    assert(logs.some((l) => l.context?.sessionID === sid && l.message === "handoff_session_created"), "200K recovery creates the handoff session only after real follow-ups");
     assert(!(await pendingNotices(sid)).length, "automatic trigger does not create a legacy notice");
   }
 
-  // 2. pirten no declared limit: default 250K triggers handoff
+  // 2. pirten no declared limit: default 250K triggers handoff after real follow-ups
   let nolimitSid;
   {
-    console.log("case pirten nolimit (180K of 250K -> handoff)");
+    console.log("case pirten nolimit (180K of 250K -> priming, then handoff after real follow-ups)");
     const mark = readLog().length;
     const { sid } = await createCase({ providerID: "pirten-mock", modelID: "mock-pirten-nolimit", text: "nolimit case", title: "case pirten nolimit" });
     nolimitSid = sid;
-    const logs = await waitForLog(mark, (l) => l.message === "handoff_complete" && l.context?.sessionID === sid);
+    const primary = await waitForLog(mark, (l) => l.message === "handoff_priming" && l.context?.sessionID === sid, 8000);
+    const primed = primary.filter((l) => l.context?.sessionID === sid);
+    assert(primed.some((l) => l.message === "handoff_trigger_queued"), "peak prompt queued once at 180K with one question", primed.map((l) => l.message));
+    assert(fs.readFileSync(handoffPath, "utf8").includes("MOCK-SUMMARY"), "initial model checkpoint written");
+    const stopped = await waitForLog(mark, (l) => l.message === "handoff_continue_stopped" && l.context?.sessionID === sid, 15000);
+    assert(stopped.some((l) => l.message === "handoff_continue_stopped" && l.context?.sessionID === sid), "peak reply ending with stop defers instead of forcing handoff");
+    assert(!(await listSessions()).some((s) => s.title.endsWith("接棒：case pirten nolimit")), "no handoff session before real follow-ups");
+    const logs = await followUntilHandoff(sid, mark, 16);
     const mine = logs.filter((l) => l.context?.sessionID === sid);
-    const triggered = mine.find((l) => l.message === "handoff_triggered");
+    const triggered = mine.filter((l) => l.message === "handoff_triggered").at(-1);
     const complete = mine.find((l) => l.message === "handoff_complete");
-    assert(fs.readFileSync(handoffPath, "utf8").includes("MOCK-SUMMARY"), "initial checkpoint written");
     assert(mine.filter((l) => l.message === "old_session_interrupted").length === 1, "only the qualified handoff interrupts the original session");
     assert(triggered?.context.reason === "tokens" && triggered.context.tokens === 180000, "absolute token trigger at 180K");
     assert(triggered && triggered.context.limit === 250000 && triggered.context.limitSource === "pirten-default", "limit=250000 source=pirten-default", triggered);
-    assert(!!complete && complete.context.handoffWritten === true && complete.context.handoffSource === "model", "handoff written from model", complete);
+    assert(!!complete && complete.context.handoffWritten === true && complete.context.handoffSource === "fallback", "token handoff writes local recovery", complete);
     const info = await sessionInfo(sid);
     assert(info.title === "[已交接] case pirten nolimit", "old session marked [已交接]", info.title);
     const handoff = fs.existsSync(handoffPath) ? fs.readFileSync(handoffPath, "utf8") : "";
-    assert(handoff.includes("## 任务目标与验收口径") && handoff.includes("MOCK-SUMMARY"), "HANDOFF.md written with model content");
+    assert(handoff.includes("## 任务目标与验收口径") && handoff.includes("本地恢复记录"), "HANDOFF.md written with local recovery content");
     const newId = complete?.context?.newSessionID;
     assert(typeof newId === "string" && newId.startsWith("ses_"), "new session id returned", newId);
     const newInfo = await sessionInfo(newId);
@@ -220,8 +244,8 @@ async function runTriggerMode() {
     const userMsg = newCtx.find((m) => m.type === "user");
     assert(userMsg?.text === HANDOFF_PROMPT || userMsg?.payload?.text === HANDOFF_PROMPT, "new session got fixed HANDOFF prompt", userMsg);
     const oldCtx = (await api(`/api/session/${sid}/context`)).data || [];
-    assert(oldCtx.filter((m) => m.type === "user" && messageMetadata(m).source === "pirten-handoff-trigger").length === 1, "peak trigger is the second counted user message");
-    assert(oldCtx.filter((m) => m.type === "user" && messageMetadata(m).source === "pirten-handoff-warmup").length === 13, "warmups are stored as attributed read-only prompts");
+    assert(oldCtx.filter((m) => m.type === "user" && messageMetadata(m).source === "pirten-handoff-trigger").length === 1, "peak trigger sent once and not counted as a user question");
+    assert(oldCtx.filter((m) => m.type === "user" && messageMetadata(m).source === "pirten-handoff-warmup").length === 0, "no automatic warmups after the stop reply");
     assert(oldCtx.filter((m) => m.type === "assistant").length === 15, "switches at exactly 15 successful assistant replies");
     const createdSessions = (await listSessions()).filter((s) => s.title.endsWith("接棒：case pirten nolimit"));
     assert(createdSessions.length === 1, "only one handoff session is created", createdSessions.map((s) => s.id));
@@ -237,7 +261,7 @@ async function runTriggerMode() {
     const until = Date.now() + 12000;
     while (Date.now() < until && !(await sessionInfo(sid)).title.includes("手动继续")) await sleep(200);
     const title = (await sessionInfo(sid)).title;
-    assert(/手动继续.*提问 2\/2/.test(title), "failed execution shows delivered count and manual continuation", title);
+    assert(/手动继续.*提问 1\/2/.test(title), "failed execution shows delivered count and manual continuation", title);
     const logs = pluginLogsSince(mark).filter((l) => l.context?.sessionID === sid);
     assert(!logs.some((l) => ["handoff_warmup_queued", "old_session_interrupted", "handoff_session_created"].includes(l.message)), "failure leaves the original session paused");
     assert(fs.readFileSync(handoffPath, "utf8").includes("MOCK-SUMMARY"), "failed execution keeps the checkpoint");
@@ -248,23 +272,27 @@ async function runTriggerMode() {
     console.log("case pirten inverse (input>context)");
     const mark = readLog().length;
     const { sid } = await createCase({ providerID: "pirten-mock", modelID: "mock-pirten-inverse", text: "inverse case", title: "case pirten inverse" });
-    const logs = await waitForLog(mark, (l) => l.message === "handoff_complete" && l.context?.sessionID === sid);
+    const logs = await waitForLog(mark, (l) => l.message === "handoff_triggered" && l.context?.sessionID === sid, 8000);
     const triggered = logs.find((l) => l.message === "handoff_triggered" && l.context?.sessionID === sid);
     assert(triggered && triggered.context.limit === 1000 && triggered.context.limitSource === "context" && triggered.context.ratio === 0.855, "limit capped to context=1000", triggered);
+    await waitForLog(mark, (l) => l.message === "handoff_continue_stopped" && l.context?.sessionID === sid, 15000);
   }
 
-  // 4. Finish the active tool before handing off.
+  // 4. Finish the active tool before priming.
   {
-    console.log("case pirten tool (safe handoff)");
+    console.log("case pirten tool (finish active tool before priming)");
     const mark = readLog().length;
     const { sid } = await createCase({ providerID: "pirten-mock", modelID: "mock-pirten-tool", text: "run a tool", title: "case pirten tool" });
-    const logs = await waitForLog(mark, (l) => l.message === "handoff_complete" && l.context?.sessionID === sid, 180000);
+    const logs = await waitForLog(mark, (l) => l.message === "handoff_trigger_queued" && l.context?.sessionID === sid, 30000);
     const mine = logs.filter((l) => l.context?.sessionID === sid);
     const { data } = await api(`/api/session/${sid}/context`);
     const tool = data.find((m) => m.type === "assistant")?.content.find((p) => p.type === "tool");
-    assert(tool?.state.status === "completed", "active tool completed before handoff", tool?.state.status);
+    assert(tool?.state.status === "completed", "active tool completed before priming prompt", tool?.state.status);
     assert(data.some((message) => message.type === "assistant" && message.content?.some((part) => part.type === "text" && part.text === "MOCK-OK rules=1")), "unqualified session continues through the model reply after its tool");
-    assert(mine.some((l) => l.message === "handoff_complete"), "tool completion leads to the automatic handoff", mine.map((l) => l.message));
+    assert(mine.some((l) => l.message === "handoff_trigger_queued"), "tool completion leads to the priming prompt", mine.map((l) => l.message));
+    const stopped = await waitForLog(mark, (l) => l.message === "handoff_continue_stopped" && l.context?.sessionID === sid, 15000);
+    const after = stopped.filter((l) => l.context?.sessionID === sid);
+    assert(!after.some((l) => ["handoff_complete", "old_session_interrupted", "handoff_session_created"].includes(l.message)), "priming stop defers without handing off", after.map((l) => l.message));
   }
 
   // A failed write must not send a continuation prompt for a stale file.
@@ -282,8 +310,9 @@ async function runTriggerMode() {
     assert(!(await listSessions()).some((s) => s.title.endsWith("接棒：case blocked")), "no continuation before a successful write");
     fs.rmdirSync(handoffPath);
     await followUp(sid, "retry write");
-    const retry = await waitForLog(mark, (l) => l.message === "handoff_complete" && l.context?.sessionID === sid);
-    assert(retry.some((l) => l.message === "handoff_complete" && l.context?.sessionID === sid), "checkpoint retries after write failure");
+    const retry = await waitForLog(mark, (l) => l.message === "handoff_written" && l.context?.sessionID === sid, 8000);
+    assert(retry.some((l) => l.message === "handoff_written" && l.context?.sessionID === sid), "checkpoint retries after write failure");
+    await waitForLog(mark, (l) => l.message === "handoff_continue_stopped" && l.context?.sessionID === sid, 15000);
   }
 
   {
@@ -391,10 +420,12 @@ async function runRestartMode() {
   const stalled = sessions.find((s) => s.title.endsWith("] peak failure"));
   assert(stalled?.title.includes("手动继续"), "restart retains the paused peak");
   await followUp(stalled.id, "resume interrupted task");
-  const logs = (await waitForLog(mark, (l) => l.context?.sessionID === stalled.id && l.message === "handoff_complete"))
+  const logs = (await waitForLog(mark, (l) => l.context?.sessionID === stalled.id && l.message === "handoff_continue_stopped", 15000))
     .filter((l) => l.context?.sessionID === stalled.id);
   assert(!logs.some((l) => l.message === "handoff_trigger_queued"), "manual continuation does not repeat the peak prompt");
-  assert((await sessionInfo(stalled.id)).title === "[已交接] peak failure", "manual continuation finishes the pending handoff after restart");
+  assert(logs.some((l) => l.message === "handoff_warmup_queued"), "manual continuation sends one continue prompt while below 15/2", logs.map((l) => l.message));
+  assert(!logs.some((l) => l.message === "handoff_complete"), "automatic continue stop defers without creating a handoff session");
+  assert((await sessionInfo(stalled.id)).title.startsWith("[待交接"), "manual continuation leaves the paused handoff pending");
 }
 
 await sleep(500);

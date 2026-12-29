@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 2026-12-29 22:30 +08:00 — 自动提示不再凑提问数，正常收尾后停止补发
+
+- 旧会话 `ses_d3df137d7ffeECyhj1K7DQOXZK` 在 180K 触发后依次收到 `pirten-handoff-trigger` 与只读检查预热提示，插件把 `pirten-handoff-trigger` 计入用户提问，凑满 15/2 后自动新建会话 `ses_d3dedf885ffdk33wkTEgl9UftL`；旧会话继续输入最终撞 250K 拒绝。新会话的 78 次快照摘要超时后用本地恢复记录覆盖了项目 `HANDOFF.md`。
+- 保留 160K/180K/200K 与 15/2 门槛，不按模型声明的上限放大阈值。所有插件来源消息（`pirten-handoff`、`-trigger`、`-warmup`）都不再计入提问；自动提示改为继续当前任务并收尾；峰值提示只发一次，继续提示最多 15 次；插件来源提示得到正常 `stop` 回复且仍不足 15/2 时转为 `deferred` 并停止补发。真实用户提问与助手回复达到门槛后仍会正常接棒。
+- 78 次快照且摘要生成失败时，若项目已有非空 `HANDOFF.md` 则保留原文件（日志 `handoff_snapshot_kept`，标记 `handoffSource: "existing"`），不再用本地恢复记录覆盖。
+- 自检 52 项通过；`README.md` 与端到端脚本已同步新提示计数和停顿语义。未重载真实宿主，旧会话被覆盖的 `HANDOFF.md` 仍需按 git 差异核对恢复。
+
 ## 2026-12-29 21:35 +08:00 — 修复非 pirten 内置模型 80% 不触发压缩
 
 - 会话 `ses_d40753d00ffexQgYqtsGHXGt5j` 使用 `opencode/deepseek-v4.1-flash-free`，达到 160K 未自动压缩，两次压缩均为 `reason: manual`。该模型内置目录声明的 `limit` 正好是 `{ context: 200000, output: 32000 }`，与 OpenCode 对未声明模型的默认填充完全相同，被 `hasDeclaredLimit` 误判为未声明而跳过。

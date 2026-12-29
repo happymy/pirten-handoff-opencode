@@ -17,24 +17,11 @@ const GENERATE_TIMEOUT_MS = 30_000;
 const SKILL_MARKER = "[pirten-handoff:session-handoff]";
 const TRIGGER_SOURCE = `${SERVICE}-trigger`;
 const WARMUP_SOURCE = `${SERVICE}-warmup`;
+const PLUGIN_SOURCES = new Set([SERVICE, TRIGGER_SOURCE, WARMUP_SOURCE]);
 const PROMPT_CHECK_MS = 10_000;
-const WARMUP_PROMPTS = [
-  "只执行一个只读检查：查看当前项目根目录的文件名，然后简短报告。不要修改文件。",
-  "只执行一个只读检查：运行 git status --short --branch，然后简短报告。不要修改文件。",
-  "只执行一个只读检查：查看最近 3 条 git 提交的标题，然后简短报告。不要修改文件。",
-  "只执行一个只读检查：运行 git diff --stat，然后简短报告。不要修改文件。",
-  "只执行一个只读检查：确认当前 Git 分支名称，然后简短报告。不要修改文件。",
-  "只执行一个只读检查：列出 scripts 目录中的文件名，然后简短报告。不要修改文件。",
-  "只执行一个只读检查：读取 package.json 的项目名称和版本，然后简短报告。不要修改文件。",
-  "只执行一个只读检查：查看 README.md 的一级标题和章节标题，然后简短报告。不要修改文件。",
-  "只执行一个只读检查：查看 CHANGELOG.md 的最近一条记录标题，然后简短报告。不要修改文件。",
-  "只执行一个只读检查：运行 git log -5 --oneline，然后简短报告。不要修改文件。",
-  "只执行一个只读检查：运行 git diff --name-only HEAD，然后简短报告。不要修改文件。",
-  "只执行一个只读检查：确认工作区是否有未提交修改，然后简短报告。不要修改文件。",
-  "只执行一个只读检查：统计 scripts 目录下的文件数量，然后简短报告。不要修改文件。",
-  "只执行一个只读检查：列出项目根目录中的隐藏文件名，不要读取 OpenCode 配置，然后简短报告。不要修改文件。",
-  "只执行一个只读检查：概括当前任务涉及的文件名，不要读取凭据或修改文件。",
-];
+const MAX_WARMUPS = 15;
+const PEAK_PROMPT = `[${SERVICE}] 已到达上下文峰值，请继续完成当前任务并收尾，不要开始新任务。`;
+const CONTINUE_PROMPT = "请继续完成当前未完成任务；如果任务已经完成，简短汇报结果并等待用户下一步指示，不要开始新任务。";
 export const DEFAULTS = {
   enabled: true,
   threshold: 0.8,
@@ -218,7 +205,7 @@ function conversationCounts(messages) {
     if (message.type === "user") {
       const text = message.text?.trim();
       const source = message.metadata?.source;
-      if (text && source !== SERVICE && source !== WARMUP_SOURCE) questions++;
+      if (text && !PLUGIN_SOURCES.has(source)) questions++;
       continue;
     }
     if (message.type !== "assistant" || message.error || message.finish === "error" ||
@@ -529,7 +516,7 @@ export function createPlugin(ctx) {
 
       const promptHook = await context.session.hook("prompt", async ({ sessionID, prompt, metadata }) => {
         const text = prompt?.text?.trim();
-        if (!sessionID || !text || [SERVICE, TRIGGER_SOURCE, WARMUP_SOURCE].includes(metadata?.source)) return;
+        if (!sessionID || !text || PLUGIN_SOURCES.has(metadata?.source)) return;
         let messages;
         try {
           messages = await context.session.context({ sessionID });
@@ -667,24 +654,36 @@ export function createPlugin(ctx) {
           }
 
           const handoffPath = path.join(targetDir, "HANDOFF.md");
-          const tempPath = `${handoffPath}.${startedAt}.tmp`;
-          try {
-            await mkdir(targetDir, { recursive: true });
-            await writeFile(tempPath, content.slice(0, 200_000), { encoding: "utf8", flag: "wx" });
+          if (reason === "turns" && source === "fallback") {
+            let existingText = "";
             try {
-              await rename(tempPath, handoffPath);
-            } catch (error) {
-              await rm(tempPath, { force: true });
-              throw error;
+              existingText = await readFile(handoffPath, "utf8");
+            } catch {}
+            if (existingText.trim()) {
+              source = "existing";
+              log("INFO", "handoff_snapshot_kept", { sessionID, reason });
             }
-            log("INFO", "handoff_written", {
-              sessionID,
-              source,
-              bytes: Buffer.byteLength(content.slice(0, 200_000), "utf8"),
-            });
-          } catch (error) {
-            log("ERROR", "handoff_write_failed", { sessionID, code: error?.code });
-            return failed();
+          }
+          if (source !== "existing") {
+            const tempPath = `${handoffPath}.${startedAt}.tmp`;
+            try {
+              await mkdir(targetDir, { recursive: true });
+              await writeFile(tempPath, content.slice(0, 200_000), { encoding: "utf8", flag: "wx" });
+              try {
+                await rename(tempPath, handoffPath);
+              } catch (error) {
+                await rm(tempPath, { force: true });
+                throw error;
+              }
+              log("INFO", "handoff_written", {
+                sessionID,
+                source,
+                bytes: Buffer.byteLength(content.slice(0, 200_000), "utf8"),
+              });
+            } catch (error) {
+              log("ERROR", "handoff_write_failed", { sessionID, code: error?.code });
+              return failed();
+            }
           }
         }
 
@@ -707,11 +706,11 @@ export function createPlugin(ctx) {
             const peak = status === "priming";
             if (peak && marker.triggerCount) return;
             const index = existing?.warmupIndex ?? 0;
-            const text = peak ? `[${SERVICE}] 已到达上下文峰值，请继续当前任务并简短报告一个只读检查结果。` : WARMUP_PROMPTS[index];
-            if (!text) {
+            if (index >= MAX_WARMUPS) {
               log("ERROR", "handoff_warmup_exhausted", { sessionID, ...counts });
               return;
             }
+            const text = peak ? PEAK_PROMPT : CONTINUE_PROMPT;
             const progress = peak ? { triggerCount: 1 } : { warmupIndex: index + 1 };
             // Admission is asynchronous. A duplicate idle event is not a reply to this prompt.
             const awaiting = { from: messages.length, assistants: counts.assistants };
@@ -874,7 +873,7 @@ export function createPlugin(ctx) {
                 return;
               }
               const input = messages.slice(awaiting.from).filter((m) => m.type === "user").at(-1);
-              if (awaiting.paused && (!input || [TRIGGER_SOURCE, WARMUP_SOURCE, SERVICE].includes(input.metadata?.source))) return;
+              if (awaiting.paused && (!input || PLUGIN_SOURCES.has(input.metadata?.source))) return;
               const replied = input && counts.assistants > awaiting.assistants &&
                 conversationCounts(messages.slice(messages.lastIndexOf(input) + 1)).assistants > 0;
               const expired = !promptChecks.has(sessionID);
@@ -886,6 +885,17 @@ export function createPlugin(ctx) {
                 const stalled = !active && (expired || reason === "context_limit" || last?.outcome === "failed");
                 await showProgress(sessionID, sessionInfo, counts, fill.totalTokens, stalled ? "待交接，请手动继续" : "待交接");
                 if (expired) watchAwaiting(sessionID);
+                return;
+              }
+              const afterInput = input ? messages.slice(messages.lastIndexOf(input) + 1) : [];
+              const lastReply = afterInput.filter((m) => m.type === "assistant").at(-1);
+              if (replied && PLUGIN_SOURCES.has(input?.metadata?.source) && !counts.eligible &&
+                  lastReply?.finish === "stop" && !lastReply.error) {
+                clearPromptCheck(sessionID);
+                const { awaiting: _awaiting, ...stoppedMarker } = existing;
+                await context.storage.set(key, { ...stoppedMarker, status: "deferred" });
+                await showProgress(sessionID, sessionInfo, counts, fill.totalTokens, "待交接");
+                log("INFO", "handoff_continue_stopped", { sessionID, ...counts });
                 return;
               }
               clearPromptCheck(sessionID);
