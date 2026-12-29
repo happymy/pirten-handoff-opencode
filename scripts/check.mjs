@@ -476,10 +476,12 @@ async function withHandoff(run) {
   const state = {
     title: "[交接中 · 助手 78/100 · 提问 1/2 · 105] fixture",
     messages, calls, model, file: path.join(directory, "HANDOFF.md"),
+    writes: [],
     emit: (type = "session.step.ended", data) => events.emit("event", { type, location, data: { sessionID, ...data } }),
     signal: (name) => events.emit(name),
     wait: (name) => once(events, name, { signal: AbortSignal.timeout(3000) }),
     marker: () => markers.get(`handoff/${sessionID}`),
+    setMarker: (value) => markers.set(`handoff/${sessionID}`, value),
   };
   const session = {
     hook(name, fn) { if (name === "prompt") state.send = (text) => fn({ sessionID, prompt: { text } }); return { dispose() {} }; },
@@ -495,7 +497,7 @@ async function withHandoff(run) {
     location, session, model: { list: () => [] },
     storage: {
       get: key => markers.get(key),
-      set(key, value) { markers.set(key, value); events.emit(value.status); },
+      set(key, value) { markers.set(key, value); state.writes.push(value); events.emit(value.status); },
       remove(key) { markers.delete(key); events.emit("removed"); },
     },
     event: { async *subscribe({ signal }) {
@@ -541,9 +543,33 @@ await checkAsync("idle during peak admission never queues a duplicate", () => wi
   assert.deepEqual(s.calls, ["prompt"]);
   assert.equal(s.marker().status, "priming");
   assert.match(s.title, /提问 1\/2/);
+  const primingWrites = s.writes.filter((value) => value.status === "priming");
+  assert.equal(primingWrites.length, 1, "priming marker is written once with all fields");
+  assert.equal(primingWrites[0].triggerCount, 1);
+  assert.ok(primingWrites[0].awaiting);
+  const awaiting = s.marker().awaiting;
+  s.emit();
+  s.emit("session.idle");
+  await new Promise(setImmediate);
+  assert.deepEqual(s.calls, ["prompt"]);
+  assert.deepEqual(s.marker().awaiting, awaiting);
+  assert.equal(s.marker().triggerCount, 1);
+  assert.equal(s.marker().peakPromptAt, primingWrites[0].peakPromptAt);
 }, async (s) => {
   s.emit("session.idle");
   await new Promise(setImmediate);
+}));
+
+await checkAsync("priming marker with triggerCount is not re-prompted or rewritten", () => withHandoff(async (s) => {
+  s.messages.splice(0, s.messages.length, question("task"), ...replies(14), { ...reply, model: s.model, tokens: { total: 180_000 } });
+  const marker = { status: "priming", reason: "tokens", at: 111, peakPromptAt: 222, triggerCount: 1, model: "pirten/test" };
+  s.setMarker(marker);
+  s.writes.length = 0;
+  s.emit();
+  await new Promise(setImmediate);
+  assert.deepEqual(s.calls, []);
+  assert.deepEqual(s.marker(), marker);
+  assert.equal(s.writes.length, 0);
 }));
 
 await checkAsync("unresolved prompt admission still switches on the 10s timeout with fallback", () => withPeak(async (s) => {
@@ -925,6 +951,98 @@ await checkAsync("hung summary generation falls back after timeout", () => withH
   } finally {
     mock.timers.reset();
   }
+}));
+
+await checkAsync("deferred peak switch keeps model HANDOFF.md and preserved marker fields", () => withHandoff(async (s, session) => {
+  s.messages.splice(0, s.messages.length, question("task"), ...replies(14), { ...reply, model: s.model, tokens: { total: 180_000 } });
+  const priming = s.wait("priming");
+  s.emit();
+  await priming;
+  await new Promise(setImmediate);
+  assert.deepEqual(s.calls, ["prompt"]);
+  const initial = s.marker();
+  assert.equal(initial.status, "priming");
+  assert.equal(initial.triggerCount, 1);
+  assert.ok(initial.awaiting);
+  await writeFile(s.file, "# Model handoff\n");
+  s.messages.push(
+    { type: "user", text: "[pirten-handoff] 已到达上下文峰值，立即 handoff，开启新会话。", metadata: { source: "pirten-handoff-trigger" } },
+    { ...reply, model: s.model, tokens: { total: 180_000 } },
+  );
+  const tool = { type: "tool", state: { status: "running" } };
+  const active = { type: "assistant", model: s.model, finish: "tool-calls", content: [tool], tokens: { total: 180_000 }, time: { created: 1 } };
+  const originalContext = session.context;
+  let inserted = false;
+  session.context = () => {
+    const marker = s.marker();
+    if (!inserted && marker?.status === "priming" && marker.readyToSwitch && !marker.awaiting) {
+      inserted = true;
+      s.messages.push(active);
+    }
+    return originalContext();
+  };
+  const deferred = s.wait("deferred");
+  s.emit();
+  await deferred;
+  await new Promise(setImmediate);
+  const paused = s.marker();
+  assert.equal(paused.status, "deferred");
+  assert.equal(paused.readyToSwitch, true);
+  assert.equal(paused.peakPromptAt, initial.peakPromptAt);
+  assert.equal(paused.at, initial.at);
+  assert.equal(paused.triggerCount, 1);
+  assert.deepEqual(s.calls, ["prompt"]);
+  tool.state.status = "completed";
+  Object.assign(active, { finish: "stop", time: { created: 1, completed: 2 } });
+  const done = s.wait("done");
+  s.emit();
+  await done;
+  assert.equal(s.title, "[已交接] fixture");
+  assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
+  assert.equal(await readFile(s.file, "utf8"), "# Model handoff\n");
+  assert.equal(s.marker().handoffSource, "existing");
+}));
+
+await checkAsync("200K deferred handoff re-enters after the active tool finishes", () => withHandoff(async (s, session) => {
+  s.messages.splice(0, s.messages.length, question("task"), ...replies(14), { ...reply, model: s.model, tokens: { total: 200_000 } });
+  const tool = { type: "tool", state: { status: "running" } };
+  const active = { type: "assistant", model: s.model, finish: "tool-calls", content: [tool], tokens: { total: 200_000 }, time: { created: 1 } };
+  const originalContext = session.context;
+  let inserted = false;
+  session.context = () => {
+    if (!inserted && s.marker()?.status === "started") {
+      inserted = true;
+      s.messages.push(active);
+    }
+    return originalContext();
+  };
+  const deferred = s.wait("deferred");
+  s.emit();
+  await deferred;
+  await new Promise(setImmediate);
+  const sticky = s.marker();
+  assert.equal(sticky.status, "deferred");
+  assert.equal(sticky.readyToSwitch, undefined);
+  assert.deepEqual(s.calls, []);
+  tool.state.status = "completed";
+  Object.assign(active, { finish: "stop", time: { created: 1, completed: 2 } });
+  const done = s.wait("done");
+  s.emit();
+  await done;
+  assert.equal(s.title, "[已交接] fixture");
+  assert.deepEqual(s.calls, ["interrupt", "接棒：fixture", "prompt"]);
+  assert.equal(s.marker().handoffSource, "fallback");
+  assert.match(await readFile(s.file, "utf8"), /本地恢复记录/);
+}));
+
+await checkAsync("stale started marker is re-entered after restart", () => withHandoff(async (s) => {
+  s.setMarker({ status: "started", switching: false, at: 1, model: "pirten/test" });
+  const done = s.wait("done");
+  s.emit();
+  await done;
+  assert.equal(s.title, "[已交接] fixture");
+  assert.deepEqual(s.calls, ["interrupt", "generate", "接棒：fixture", "prompt"]);
+  assert.equal(s.marker().status, "done");
 }));
 
 await checkAsync("successive handoffs keep a single continuation prefix", () => withHandoff(async (s) => {

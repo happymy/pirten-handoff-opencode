@@ -546,14 +546,15 @@ export function createPlugin(ctx) {
         const peakReady = existing?.readyToSwitch === true;
         const localOnly = (reason === "tokens" || reason === "ratio") && totalTokens >= LOCAL_ONLY_TOKENS;
         const canSwitch = reason !== "turns" && (peakReady || counts.eligible || localOnly);
-        const keepReady = existing?.readyToSwitch ? { readyToSwitch: true } : {};
+        // Keep prior marker fields (at/peakPromptAt/readyToSwitch/triggerCount) across rewrites; awaiting is superseded.
+        const { awaiting: _awaiting, ...baseMarker } = existing || {};
         const cancelled = () => controller.signal.aborted || recheck.get(sessionID)?.stopped;
         async function failed(newSessionID) {
           if (!canSwitch) return context.storage.remove(key);
           await showProgress(sessionID, { title: oldTitle }, counts, totalTokens, "待交接");
           await context.storage.set(key, newSessionID
             ? { status: "prompt_failed", newSessionID }
-            : { status: "retry", reason, step: message.id ?? counts.assistants, ...keepReady });
+            : { ...baseMarker, status: "retry", reason, step: message.id ?? counts.assistants });
         }
         async function changedDuringSwitch(beforeInterrupt) {
           let latest;
@@ -577,7 +578,7 @@ export function createPlugin(ctx) {
 
           // A session interrupt is process-local; never replay it against a newer user request.
           const status = beforeInterrupt && !newInput ? "deferred" : "settling";
-          await context.storage.set(key, { status, reason, ...keepReady });
+          await context.storage.set(key, { ...baseMarker, status, reason });
           await showProgress(sessionID, { title: oldTitle }, current, fill?.totalTokens ?? 0, "待交接");
           if (!recheck.has(sessionID)) recheck.set(sessionID, {});
           log("INFO", "handoff_waiting_for_activity", { sessionID, status, ...current });
@@ -587,9 +588,10 @@ export function createPlugin(ctx) {
         if (!continuing) {
           try {
             await context.storage.set(key, {
+              ...baseMarker,
               status: "started",
               switching: canSwitch,
-              at: startedAt,
+              at: existing?.at ?? startedAt,
               model: `${model.providerID}/${model.id}`,
             });
           } catch (error) {
@@ -626,22 +628,25 @@ export function createPlugin(ctx) {
         if (canSwitch) await showProgress(sessionID, sessionInfo, counts, totalTokens, "交接中");
         const immediatePeak = !canSwitch && (reason === "tokens" || reason === "ratio");
         if (immediatePeak) {
+          if (existing?.triggerCount) {
+            await showProgress(sessionID, sessionInfo, counts, totalTokens, "待交接");
+            return;
+          }
+          const awaiting = { from: messages.length, assistants: counts.assistants };
           const marker = {
-            ...(existing || {}),
+            ...baseMarker,
             status: "priming",
             reason,
             at: existing?.at ?? startedAt,
             peakPromptAt: existing?.peakPromptAt ?? startedAt,
             handoffSource: existing?.handoffSource,
             model: `${model.providerID}/${model.id}`,
+            triggerCount: 1,
+            awaiting,
           };
           delete marker.readyToSwitch;
-          delete marker.awaiting;
           await context.storage.set(key, marker);
           await showProgress(sessionID, sessionInfo, counts, totalTokens, "待交接");
-          if (marker.triggerCount) return;
-          const awaiting = { from: messages.length, assistants: counts.assistants };
-          await context.storage.set(key, { ...marker, triggerCount: 1, awaiting });
           if (cancelled()) return;
           // Keep the per-session lock available for the timeout even if admission hangs.
           void sendPeakPrompt(sessionID, { triggerCount: 1, assistants: counts.assistants });
@@ -766,7 +771,7 @@ export function createPlugin(ctx) {
         }
 
         const notifyTarget = newSessionID;
-        const bodyParts = ["HANDOFF.md 已写入项目根目录", "已新建接棒会话并发送固定句"];
+        const bodyParts = [source === "existing" ? "已保留模型写入的 HANDOFF.md" : "HANDOFF.md 已写入项目根目录", "已新建接棒会话并发送固定句"];
         if (source === "fallback") bodyParts.push("使用本地恢复记录，需核对进度");
         if (totalTokens) bodyParts.push(`上下文 ${Math.round(ratio * 100)}%`);
         try {
@@ -833,7 +838,7 @@ export function createPlugin(ctx) {
             return;
           }
           let fill = latestContextFill(messages);
-          if (rejected && !fill?.message?.model) {
+          if (rejected && !(fill?.state === "measured" && fill.message?.model)) {
             fill = { state: "measured", totalTokens: 0, message: await context.session.get({ sessionID }) };
           }
           if (fill?.state !== "measured") return;
@@ -864,7 +869,7 @@ export function createPlugin(ctx) {
           const ratio = fill.totalTokens / limit.value;
           if (pirten) {
             const existing = await context.storage.get(handoffKey(sessionID));
-            if (existing && !["deferred", "snapshot", "priming", "warming", "retry", "settling"].includes(existing.status)) return;
+            if (existing && !["started", "deferred", "snapshot", "priming", "warming", "retry", "settling"].includes(existing.status)) return;
             if (fill.totalTokens >= WARN_TOKENS) highUsage.add(sessionID);
             else if (fill.totalTokens) highUsage.delete(sessionID);
             const counts = conversationCounts(messages);
@@ -894,8 +899,7 @@ export function createPlugin(ctx) {
                 conversationCounts(afterInput).assistants > 0;
               const finished = replied && lastReply && lastReply.finish !== "tool-calls";
               const expired = !promptChecks.has(sessionID);
-              const active = hasActiveTool(messages) || unfinishedStep(messages) ||
-                (!finished && expired && sessionInfo?.time?.busy > (sessionInfo?.time?.idle ?? 0));
+              const active = hasActiveTool(messages) || unfinishedStep(messages);
               const immediate = existing.status === "priming" || existing.status === "warming";
               let stalledSwitch = false;
               if (counts.assistants < ASSISTANT_HANDOFF && (!finished || active)) {
@@ -925,7 +929,9 @@ export function createPlugin(ctx) {
               waiting.set(sessionID, reason);
               return;
             }
-            if (!reason || (existing && reason === "turns") || (deferred && existing.status === "deferred" && !counts.eligible)) {
+            const localOnly = (reason === "tokens" || reason === "ratio") && fill.totalTokens >= LOCAL_ONLY_TOKENS;
+            if (!reason || (existing && reason === "turns") ||
+                (deferred && existing.status === "deferred" && !counts.eligible && !existing.readyToSwitch && !localOnly)) {
               await showProgress(sessionID, sessionInfo, counts, fill.totalTokens, deferred && "待交接");
               return;
             }

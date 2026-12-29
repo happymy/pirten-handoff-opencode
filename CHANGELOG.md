@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 2026-12-29 23:12 +08:00 — 逻辑审查修复：保留交接标记字段与 deferred 重入
+
+- 切换途中、deferred、失败重试和 `started` 标记重写时保留既有字段（`at`/`peakPromptAt`/`readyToSwitch`/`triggerCount` 等），避免峰值提示后模型写入的 `HANDOFF.md` 因 `peakPromptAt` 丢失被本地恢复记录覆盖；`started` 标记沿用已有 `at`。
+- `deferred` 状态在 `readyToSwitch` 或当前用量达到 200K（`localOnly`）时允许重入并自动接棒，不再永久停留在待交接。
+- 峰值 `priming` 首次将 `triggerCount` 与 `awaiting` 合并为一次 `storage.set` 写入；已有 `triggerCount` 时仅更新进度后返回，不重复发送提示、不重写或丢失 `awaiting`。
+- 等待判定移除陈旧的 `time.busy > time.idle` 比较，仅以活跃工具和未完成步骤判断；`started` 状态加入重启可重入白名单；被拒绝消息若已带 measured 模型用量则不再强制归零；`handoffSource: "existing"` 的推送通知文案改为“已保留模型写入的 HANDOFF.md”。
+- `node scripts/check.mjs` 56 项通过（新增：deferred 保留模型 `HANDOFF.md` 与标记字段、200K deferred 重入、`priming` 单次写入与 `triggerCount` 不重发、残留 `started` 重入）；隔离 `e2e.mjs` 的 `trigger`、`restart`、`default` 全部通过。未重载真实宿主。
+
 ## 2026-12-29 22:58 +08:00 — 到达峰值后立即 handoff，回复即接棒
 
 - 真实手动流程（会话 `ses_d3ede5fedffeHHa62680uC5M4T` 收到用户“立即handoff 开新会话”、模型写 `HANDOFF.md`、插件启动接棒）与旧异常时间线（`ses_d3df137d7ffeECyhj1K7DQOXZK` 靠插件提示凑满 15/2）对比确认：峰值应发一条“立即 handoff，开启新会话”指令，模型写完文件即切换，不再发继续/收尾提示凑数。
