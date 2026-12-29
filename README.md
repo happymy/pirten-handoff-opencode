@@ -39,7 +39,7 @@ OpenCode V2 全局插件：Pirten 从首轮自动加载 `session-handoff`，在�
 
 已启用本地插件且已关闭自动压缩的用户无需改配置。更新插件或技能后，可用 OpenCode 的 `/reload` 重新加载。插件不读取或修改 OpenCode 配置文件，不访问配置 API。它只使用宿主传入的插件选项和运行时信息；ID 直接匹配时不会查询 provider，别名匹配仅查询当前 provider 的 `settings.baseURL`。
 
-首次匹配时从当前用户的 `~/.agents/skills/session-handoff/SKILL.md` 读取正文并缓存，使用 `session.hook("context")` 注入每一次主模型请求，并使用 `session.hook("prompt")` 在用户发送时更新提问计数，包括工具续跑和接棒会话。不会改写已有消息或额外发起技能调用。技能文件缺失、为空或路径被重定向时，记录 `handoff_skill_unavailable` 并注入精简规则；阈值仍由插件执行。技能正文会发给匹配的模型，请勿在其中放入凭据。
+首次匹配时从当前用户的 `~/.agents/skills/session-handoff/SKILL.md` 读取正文并缓存，使用 `session.hook("context")` 注入每一次主模型请求，并使用 `session.hook("prompt")` 在用户发送时更新提问计数，包括工具续跑和接棒会话。不会改写已有消息或额外发起技能调用。技能文件缺失、为空或路径被重定向时，记录 `handoff_skill_unavailable` 并注入精简规则；阈值仍由插件执行。技能正文会发给匹配的模型，请勿在其中放入凭据。注入内容还包含禁止创建、调用或继续使用子代理、子会话（含 `ownWork`、团队工具等委派方式）的规则；Pirten 的 100 次 API 调用限额按父子会话树共享，使用子代理会提前耗尽额度。
 
 首次安装示例（将路径替换为插件目录）：
 

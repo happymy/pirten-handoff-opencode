@@ -425,6 +425,7 @@ async function checkSnapshotUpgrade(trigger) {
     await hook({ model, system });
     assert.equal(system.length, 1);
     assert.ok(system[0].text.includes("session-handoff"));
+    assert.ok(system[0].text.includes("禁止创建、调用或继续使用任何子代理、子会话"));
     await firstSave;
     assert.equal(await readFile(path.join(directory, "HANDOFF.md"), "utf8"), "# Test summary\n");
     assert.deepEqual(interruptions, [], "78 turns alone must not interrupt the session");

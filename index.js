@@ -71,6 +71,7 @@ async function loadInstructions() {
     SKILL_MARKER, "当前 Pirten 会话强制遵守 session-handoff，规则已注入，无需重复调用技能。",
     rules,
     `交接由插件执行，次数以本段为准。助手回复和工具调用合计达到 ${TURN_LIMIT} 次时仅保存 HANDOFF.md 快照，继续当前任务。助手回复上限为 ${ASSISTANT_LIMIT} 次，达到 ${ASSISTANT_HANDOFF} 次即自动接棒，不等待更多提问，同一条回复中的工具不另计。更早遇到上下文达到 ${TOKEN_LIMIT} tokens、比例阈值或服务端拒绝时，仍需助手回复至少 ${MIN_ASSISTANTS} 次且提问至少 ${MIN_QUESTIONS} 轮才自动接棒。插件会等待当前工具结束。不得凑轮次、重复写入或自行新建会话。`,
+    "禁止创建、调用或继续使用任何子代理、子会话，不得通过 ownWork、团队工具或其他委派方式绕过。允许在当前会话内并行运行普通工具和命令。",
     "禁止读取 OpenCode 配置文件。",
   ].join("\n\n");
 }
