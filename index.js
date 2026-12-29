@@ -1,4 +1,4 @@
-import { mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -19,9 +19,7 @@ const TRIGGER_SOURCE = `${SERVICE}-trigger`;
 const WARMUP_SOURCE = `${SERVICE}-warmup`;
 const PLUGIN_SOURCES = new Set([SERVICE, TRIGGER_SOURCE, WARMUP_SOURCE]);
 const PROMPT_CHECK_MS = 10_000;
-const MAX_WARMUPS = 15;
-const PEAK_PROMPT = `[${SERVICE}] 已到达上下文峰值，请继续完成当前任务并收尾，不要开始新任务。`;
-const CONTINUE_PROMPT = "请继续完成当前未完成任务；如果任务已经完成，简短汇报结果并等待用户下一步指示，不要开始新任务。";
+const PEAK_PROMPT = `[${SERVICE}] 已到达上下文峰值，立即 handoff，开启新会话。`;
 export const DEFAULTS = {
   enabled: true,
   threshold: 0.8,
@@ -58,7 +56,7 @@ async function loadInstructions() {
   return [
     SKILL_MARKER, "当前 Pirten 会话强制遵守 session-handoff，规则已注入，无需重复调用技能。",
     rules,
-    `交接由插件执行，次数以本段为准。助手回复和工具调用合计达到 ${TURN_LIMIT} 次时仅保存 HANDOFF.md 快照，继续当前任务。助手回复上限为 ${ASSISTANT_LIMIT} 次，达到 ${ASSISTANT_HANDOFF} 次即自动接棒，不等待更多提问，同一条回复中的工具不另计。更早遇到上下文达到 ${TOKEN_LIMIT} tokens、比例阈值或服务端拒绝时，仍需助手回复至少 ${MIN_ASSISTANTS} 次且提问至少 ${MIN_QUESTIONS} 轮才自动接棒。插件会等待当前工具结束。不得凑轮次、重复写入或自行新建会话。`,
+    `交接由插件执行，次数以本段为准。助手回复和工具调用合计达到 ${TURN_LIMIT} 次时仅保存 HANDOFF.md 快照，继续当前任务。助手回复上限为 ${ASSISTANT_LIMIT} 次，达到 ${ASSISTANT_HANDOFF} 次即自动接棒，不等待更多提问，同一条回复中的工具不另计。更早遇到上下文达到 ${TOKEN_LIMIT} tokens 或比例阈值时，插件会发送“立即 handoff，开启新会话”的提示：收到后立即把当前进度写入 HANDOFF.md 并结束回复，不要开始新工作，由插件创建接棒会话，不再等待 15/2。达到 200K 时改用本地恢复记录直接接棒；服务端已拒绝时仍按助手回复至少 ${MIN_ASSISTANTS} 次且提问至少 ${MIN_QUESTIONS} 轮判定。插件会等待当前工具结束。不得凑轮次、重复写入或自行新建会话。`,
     "允许用户开启多个相互独立的顶层会话，也允许在当前会话内并行运行普通工具和命令；但禁止创建、调用或继续使用任何子代理、子会话，不得通过 ownWork、团队工具或其他委派方式绕过。",
     "禁止读取 OpenCode 配置文件。",
   ].join("\n\n");
@@ -385,7 +383,7 @@ export function createPlugin(ctx) {
         awaitingChecks.set(sessionID, timer);
       }
 
-      async function sendWatchedPrompt(sessionID, text, peak, progress) {
+      async function sendPeakPrompt(sessionID, progress) {
         clearPromptCheck(sessionID);
         const timer = setTimeout(() => {
           promptChecks.delete(sessionID);
@@ -394,10 +392,10 @@ export function createPlugin(ctx) {
         timer.unref?.();
         promptChecks.set(sessionID, timer);
         try {
-          await context.session.prompt({ sessionID, text, metadata: { source: peak ? TRIGGER_SOURCE : WARMUP_SOURCE }, resume: true });
-          log("INFO", peak ? "handoff_trigger_queued" : "handoff_warmup_queued", { sessionID, ...progress });
+          await context.session.prompt({ sessionID, text: PEAK_PROMPT, metadata: { source: TRIGGER_SOURCE }, resume: true });
+          log("INFO", "handoff_trigger_queued", { sessionID, ...progress });
         } catch (error) {
-          log("WARN", peak ? "handoff_notice_failed" : "handoff_warmup_failed", { sessionID, error: safeError(error) });
+          log("WARN", "handoff_notice_failed", { sessionID, error: safeError(error) });
         }
       }
 
@@ -545,14 +543,17 @@ export function createPlugin(ctx) {
         const key = handoffKey(sessionID);
         const startedAt = Date.now();
         const oldTitle = redact(taskTitle(sessionInfo?.title));
-        const canSwitch = reason !== "turns" && counts.eligible;
+        const peakReady = existing?.readyToSwitch === true;
+        const localOnly = (reason === "tokens" || reason === "ratio") && totalTokens >= LOCAL_ONLY_TOKENS;
+        const canSwitch = reason !== "turns" && (peakReady || counts.eligible || localOnly);
+        const keepReady = existing?.readyToSwitch ? { readyToSwitch: true } : {};
         const cancelled = () => controller.signal.aborted || recheck.get(sessionID)?.stopped;
         async function failed(newSessionID) {
           if (!canSwitch) return context.storage.remove(key);
           await showProgress(sessionID, { title: oldTitle }, counts, totalTokens, "待交接");
           await context.storage.set(key, newSessionID
             ? { status: "prompt_failed", newSessionID }
-            : { status: "retry", reason, step: message.id ?? counts.assistants });
+            : { status: "retry", reason, step: message.id ?? counts.assistants, ...keepReady });
         }
         async function changedDuringSwitch(beforeInterrupt) {
           let latest;
@@ -567,14 +568,16 @@ export function createPlugin(ctx) {
           }
           const current = conversationCounts(latest);
           const fill = latestContextFill(latest);
-          const newInput = current.questions !== counts.questions || latest.at(-1)?.type === "user" ||
-            (beforeInterrupt && fill && latest.slice(fill.index + 1).some((m) => m.type === "user"));
+          const lastMessage = latest.at(-1);
+          const isFreshUser = (m) => m?.type === "user" && !PLUGIN_SOURCES.has(m.metadata?.source);
+          const newInput = current.questions !== counts.questions || isFreshUser(lastMessage) ||
+            (beforeInterrupt && fill && latest.slice(fill.index + 1).some(isFreshUser));
           if (!newInput && !hasActiveTool(latest) &&
               (beforeInterrupt || (current.assistants === counts.assistants && !unfinishedStep(latest)))) return false;
 
           // A session interrupt is process-local; never replay it against a newer user request.
           const status = beforeInterrupt && !newInput ? "deferred" : "settling";
-          await context.storage.set(key, { status, reason });
+          await context.storage.set(key, { status, reason, ...keepReady });
           await showProgress(sessionID, { title: oldTitle }, current, fill?.totalTokens ?? 0, "待交接");
           if (!recheck.has(sessionID)) recheck.set(sessionID, {});
           log("INFO", "handoff_waiting_for_activity", { sessionID, status, ...current });
@@ -621,10 +624,35 @@ export function createPlugin(ctx) {
         }
 
         if (canSwitch) await showProgress(sessionID, sessionInfo, counts, totalTokens, "交接中");
+        const immediatePeak = !canSwitch && (reason === "tokens" || reason === "ratio");
+        if (immediatePeak) {
+          const marker = {
+            ...(existing || {}),
+            status: "priming",
+            reason,
+            at: existing?.at ?? startedAt,
+            peakPromptAt: existing?.peakPromptAt ?? startedAt,
+            handoffSource: existing?.handoffSource,
+            model: `${model.providerID}/${model.id}`,
+          };
+          delete marker.readyToSwitch;
+          delete marker.awaiting;
+          await context.storage.set(key, marker);
+          await showProgress(sessionID, sessionInfo, counts, totalTokens, "待交接");
+          if (marker.triggerCount) return;
+          const awaiting = { from: messages.length, assistants: counts.assistants };
+          await context.storage.set(key, { ...marker, triggerCount: 1, awaiting });
+          if (cancelled()) return;
+          // Keep the per-session lock available for the timeout even if admission hangs.
+          void sendPeakPrompt(sessionID, { triggerCount: 1, assistants: counts.assistants });
+          log("INFO", "handoff_priming", { sessionID, reason, ...counts, handoffSource: existing?.handoffSource });
+          return;
+        }
         let source = existing?.handoffSource;
-        if (!continuing) {
+        const afterPeak = peakReady || existing?.status === "priming" || existing?.status === "warming";
+        if (canSwitch || !continuing) {
           let content;
-          if (reason !== "context_limit" && totalTokens < LOCAL_ONLY_TOKENS &&
+          if (!afterPeak && reason !== "context_limit" && totalTokens < LOCAL_ONLY_TOKENS &&
               !(canSwitch && (reason === "tokens" || reason === "ratio"))) {
             try {
               const generated = await withTimeout(
@@ -654,12 +682,16 @@ export function createPlugin(ctx) {
           }
 
           const handoffPath = path.join(targetDir, "HANDOFF.md");
-          if (reason === "turns" && source === "fallback") {
+          if (source === "fallback" && (reason === "turns" || afterPeak)) {
             let existingText = "";
+            let keep = reason === "turns";
             try {
               existingText = await readFile(handoffPath, "utf8");
+              if (!keep) {
+                keep = (await stat(handoffPath)).mtimeMs >= (existing?.peakPromptAt ?? existing?.at ?? startedAt);
+              }
             } catch {}
-            if (existingText.trim()) {
+            if (existingText.trim() && keep) {
               source = "existing";
               log("INFO", "handoff_snapshot_kept", { sessionID, reason });
             }
@@ -688,9 +720,7 @@ export function createPlugin(ctx) {
         }
 
         if (!canSwitch) {
-          let status = "deferred";
-          if (reason === "turns") status = "snapshot";
-          if (reason === "tokens" || reason === "ratio") status = counts.questions < MIN_QUESTIONS ? "priming" : "warming";
+          const status = reason === "turns" ? "snapshot" : "deferred";
           const marker = {
             ...(existing || {}),
             status,
@@ -700,25 +730,9 @@ export function createPlugin(ctx) {
             model: `${model.providerID}/${model.id}`,
           };
           delete marker.awaiting;
+          delete marker.readyToSwitch;
           await context.storage.set(key, marker);
           await showProgress(sessionID, sessionInfo, counts, totalTokens, status !== "snapshot" && "待交接");
-          if (status === "priming" || status === "warming") {
-            const peak = status === "priming";
-            if (peak && marker.triggerCount) return;
-            const index = existing?.warmupIndex ?? 0;
-            if (index >= MAX_WARMUPS) {
-              log("ERROR", "handoff_warmup_exhausted", { sessionID, ...counts });
-              return;
-            }
-            const text = peak ? PEAK_PROMPT : CONTINUE_PROMPT;
-            const progress = peak ? { triggerCount: 1 } : { warmupIndex: index + 1 };
-            // Admission is asynchronous. A duplicate idle event is not a reply to this prompt.
-            const awaiting = { from: messages.length, assistants: counts.assistants };
-            await context.storage.set(key, { ...marker, ...progress, awaiting });
-            if (cancelled()) return;
-            // Keep the per-session lock available for the timeout even if admission hangs.
-            void sendWatchedPrompt(sessionID, text, peak, { ...progress, assistants: counts.assistants });
-          }
           log("INFO", `handoff_${status}`, { sessionID, reason, ...counts, handoffSource: source });
           return;
         }
@@ -874,31 +888,36 @@ export function createPlugin(ctx) {
               }
               const input = messages.slice(awaiting.from).filter((m) => m.type === "user").at(-1);
               if (awaiting.paused && (!input || PLUGIN_SOURCES.has(input.metadata?.source))) return;
-              const replied = input && counts.assistants > awaiting.assistants &&
-                conversationCounts(messages.slice(messages.lastIndexOf(input) + 1)).assistants > 0;
-              const expired = !promptChecks.has(sessionID);
-              const active = hasActiveTool(messages) || unfinishedStep(messages) ||
-                (!replied && expired && sessionInfo?.time?.busy > (sessionInfo?.time?.idle ?? 0));
-              if (counts.assistants < ASSISTANT_HANDOFF && (!replied || active)) {
-                if (overflow && existing.reason !== reason) await context.storage.set(key, { ...existing, reason });
-                if (active || expired) waiting.set(sessionID, reason);
-                const stalled = !active && (expired || reason === "context_limit" || last?.outcome === "failed");
-                await showProgress(sessionID, sessionInfo, counts, fill.totalTokens, stalled ? "待交接，请手动继续" : "待交接");
-                if (expired) watchAwaiting(sessionID);
-                return;
-              }
               const afterInput = input ? messages.slice(messages.lastIndexOf(input) + 1) : [];
               const lastReply = afterInput.filter((m) => m.type === "assistant").at(-1);
-              if (replied && PLUGIN_SOURCES.has(input?.metadata?.source) && !counts.eligible &&
-                  lastReply?.finish === "stop" && !lastReply.error) {
-                clearPromptCheck(sessionID);
-                const { awaiting: _awaiting, ...stoppedMarker } = existing;
-                await context.storage.set(key, { ...stoppedMarker, status: "deferred" });
-                await showProgress(sessionID, sessionInfo, counts, fill.totalTokens, "待交接");
-                log("INFO", "handoff_continue_stopped", { sessionID, ...counts });
-                return;
+              const replied = input && counts.assistants > awaiting.assistants &&
+                conversationCounts(afterInput).assistants > 0;
+              const finished = replied && lastReply && lastReply.finish !== "tool-calls";
+              const expired = !promptChecks.has(sessionID);
+              const active = hasActiveTool(messages) || unfinishedStep(messages) ||
+                (!finished && expired && sessionInfo?.time?.busy > (sessionInfo?.time?.idle ?? 0));
+              const immediate = existing.status === "priming" || existing.status === "warming";
+              let stalledSwitch = false;
+              if (counts.assistants < ASSISTANT_HANDOFF && (!finished || active)) {
+                if (overflow && existing.reason !== reason) await context.storage.set(key, { ...existing, reason });
+                if (active || expired) waiting.set(sessionID, reason);
+                const stalled = !active && (reason === "context_limit" || last?.outcome === "failed" ||
+                  (expired && lastReply?.finish !== "tool-calls"));
+                if (stalled && immediate) {
+                  stalledSwitch = true;
+                } else {
+                  await showProgress(sessionID, sessionInfo, counts, fill.totalTokens, stalled ? "待交接，请手动继续" : "待交接");
+                  if (expired) watchAwaiting(sessionID);
+                  return;
+                }
               }
               clearPromptCheck(sessionID);
+              if (immediate && (finished || stalledSwitch)) {
+                const { awaiting: _awaiting, ...ready } = existing;
+                existing.readyToSwitch = true;
+                delete existing.awaiting;
+                await context.storage.set(key, { ...ready, reason, readyToSwitch: true });
+              }
             }
             if (stopped || controller.signal.aborted) return;
             if (reason && (hasActiveTool(messages) || (existing?.status === "settling" &&

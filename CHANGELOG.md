@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 2026-12-29 22:58 +08:00 — 到达峰值后立即 handoff，回复即接棒
+
+- 真实手动流程（会话 `ses_d3ede5fedffeHHa62680uC5M4T` 收到用户“立即handoff 开新会话”、模型写 `HANDOFF.md`、插件启动接棒）与旧异常时间线（`ses_d3df137d7ffeECyhj1K7DQOXZK` 靠插件提示凑满 15/2）对比确认：峰值应发一条“立即 handoff，开启新会话”指令，模型写完文件即切换，不再发继续/收尾提示凑数。
+- 峰值触发（`tokens`/`ratio` 且未满足 15/2、未到 200K）改为发送 `[pirten-handoff] 已到达上下文峰值，立即 handoff，开启新会话。`（来源 `pirten-handoff-trigger`，不计入提问），标记 `priming` 并记录 `peakPromptAt`。收到插件指令后的正常结束回复（`finish !== "tool-calls"`、无活跃工具/未完成步骤）即设 `readyToSwitch` 并接棒；10 秒超时、执行失败或被上下文拒绝且无活跃工具时回退本地恢复记录并接棒。删除继续/预热提示及 `MAX_WARMUPS`。
+- 200K+ 或 `peakReady` 的峰值触发直接切换，不请求模型摘要；所有峰值路径先写入或保留 `HANDOFF.md`；若模型在 `peakPromptAt` 之后写了非空 `HANDOFF.md`（`mtime >= peakPromptAt`）则保留不覆盖（`handoffSource: "existing"`），否则写入恢复记录覆盖过期文件。78 次快照保留既有非空文件逻辑不变。
+- `changedDuringSwitch` 的新输入检测排除插件来源消息（`PLUGIN_SOURCES`），避免把峰值提示误判为新用户输入而无限推迟；`generate` 条件改为 `!afterPeak`，峰值提示后不再覆盖或重新请求摘要。
+- `node scripts/check.mjs` 52 项通过；隔离 `e2e.mjs` 的 `trigger`、`restart`、`default` 全部通过（含 180K 峰值提示后回复即接棒、200K 直接切换、峰值执行失败 10 秒后回退、工具路径、写入失败重试、重启终态）。未重载真实宿主。
+
 ## 2026-12-29 22:30 +08:00 — 自动提示不再凑提问数，正常收尾后停止补发
 
 - 旧会话 `ses_d3df137d7ffeECyhj1K7DQOXZK` 在 180K 触发后依次收到 `pirten-handoff-trigger` 与只读检查预热提示，插件把 `pirten-handoff-trigger` 计入用户提问，凑满 15/2 后自动新建会话 `ses_d3dedf885ffdk33wkTEgl9UftL`；旧会话继续输入最终撞 250K 拒绝。新会话的 78 次快照摘要超时后用本地恢复记录覆盖了项目 `HANDOFF.md`。

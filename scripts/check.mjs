@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { mock } from "node:test";
 import { EventEmitter, on, once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import plugin, { __test, DEFAULTS, PIRTEN_DEFAULT_LIMIT, HANDOFF_PROMPT } from "../index.js";
@@ -267,7 +267,7 @@ try {
   await rm(promptDirectory, { recursive: true, force: true });
 }
 
-await checkAsync("priming stops after the model ends its turn until a real second question", async () => {
+await checkAsync("peak instruction asks for immediate handoff and switches after the model writes HANDOFF.md", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "pirten-handoff-state-"));
   try {
     const location = { directory };
@@ -282,8 +282,6 @@ await checkAsync("priming stops after the model ends its turn until a real secon
     const interruptions = [];
     const created = [];
     let generations = 0;
-    let deferredResolve;
-    const deferredSaved = new Promise((resolve) => { deferredResolve = resolve; });
     let finish;
     const done = new Promise((resolve) => { finish = resolve; });
     const queue = [];
@@ -316,9 +314,10 @@ await checkAsync("priming stops after the model ends its turn until a real secon
         interrupt(input) { interruptions.push(input); return { interrupted: true }; },
         generate: () => { generations += 1; return { text: "# Test summary\n" }; },
         create: (input) => { created.push(input); return { id: "next" }; },
-        prompt(input) {
+        async prompt(input) {
           prompts.push(input);
           if (input.sessionID !== sessionID) return {};
+          await writeFile(path.join(directory, "HANDOFF.md"), "# Model handoff\n");
           messages.push(
             { type: "user", text: input.text, metadata: input.metadata },
             { type: "assistant", model, finish: "stop", tokens: { total: 180_000 }, content: [{ type: "text", text: "ok" }] },
@@ -332,7 +331,6 @@ await checkAsync("priming stops after the model ends its turn until a real secon
         get: (key) => storage.get(key),
         set(key, value) {
           storage.set(key, value);
-          if (value.status === "deferred") deferredResolve();
           if (value.status === "done") finish();
         },
         remove: (key) => storage.delete(key),
@@ -341,35 +339,20 @@ await checkAsync("priming stops after the model ends its turn until a real secon
     });
     emit({ type: "session.step.ended", location, data: { sessionID } });
     await Promise.race([
-      deferredSaved,
-      new Promise((_, reject) => setTimeout(() => reject(new Error("handoff state machine timed out")), 3000)),
-    ]);
-    assert.equal(interruptions.length, 0);
-    assert.equal(created.length, 0);
-    assert.equal(generations, 1);
-    const sessionPrompts = prompts.filter((item) => item.sessionID === sessionID);
-    assert.equal(sessionPrompts.length, 1);
-    assert.equal(sessionPrompts[0].metadata?.source, "pirten-handoff-trigger");
-    assert.match(sessionPrompts[0].text, /上下文峰值/);
-    assert.equal(storage.get(`handoff/${sessionID}`).status, "deferred");
-    emit({ type: "session.step.ended", location, data: { sessionID } });
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(prompts.filter((item) => item.sessionID === sessionID).length, 1, "deferred priming sends nothing more");
-    messages.push(
-      question("second"),
-      ...replies(12),
-      { ...reply, model, tokens: { total: 180_000 } },
-    );
-    emit({ type: "session.step.ended", location, data: { sessionID } });
-    await Promise.race([
       done,
       new Promise((_, reject) => setTimeout(() => reject(new Error("handoff state machine timed out")), 3000)),
     ]);
     assert.equal(interruptions.length, 1);
     assert.equal(created.length, 1);
-    assert.equal(generations, 1);
-    assert.equal(prompts.filter((item) => item.sessionID === "next" && item.text === HANDOFF_PROMPT).length, 1);
+    assert.equal(generations, 0);
+    const sessionPrompts = prompts.filter((item) => item.sessionID === sessionID);
+    assert.equal(sessionPrompts.length, 1);
+    assert.equal(sessionPrompts[0].metadata?.source, "pirten-handoff-trigger");
+    assert.match(sessionPrompts[0].text, /上下文峰值.*立即 handoff，开启新会话/);
+    assert.equal(await readFile(path.join(directory, "HANDOFF.md"), "utf8"), "# Model handoff\n");
     assert.equal(storage.get(`handoff/${sessionID}`).status, "done");
+    assert.equal(storage.get(`handoff/${sessionID}`).handoffSource, "existing");
+    assert.equal(prompts.filter((item) => item.sessionID === "next" && item.text === HANDOFF_PROMPT).length, 1);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -555,132 +538,142 @@ async function withPeak(run, duringSend, assistants = 15) {
 }
 
 await checkAsync("idle during peak admission never queues a duplicate", () => withPeak(async (s) => {
-  assert.deepEqual(s.calls, ["generate", "prompt"]);
+  assert.deepEqual(s.calls, ["prompt"]);
+  assert.equal(s.marker().status, "priming");
   assert.match(s.title, /提问 1\/2/);
 }, async (s) => {
   s.emit("session.idle");
   await new Promise(setImmediate);
 }));
 
-await checkAsync("unresolved prompt admission does not hold the timeout lock", () => withPeak(async (s) => {
+await checkAsync("unresolved prompt admission still switches on the 10s timeout with fallback", () => withPeak(async (s) => {
+  const done = s.wait("done");
   await s.tick(10_000);
-  assert.match(s.title, /手动继续.*提问 1\/2/);
-  assert.deepEqual(s.calls, ["generate", "prompt"]);
+  await done;
+  assert.equal(s.title, "[已交接] fixture");
+  assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
+  assert.equal(s.marker().handoffSource, "fallback");
+  assert.match(await readFile(s.file, "utf8"), /本地恢复记录/);
 }, (s) => {
   s.signal("queued");
   return new Promise(() => {});
 }));
 
 await checkAsync("a pending peak cannot block the 79th reply", () => withPeak(async (s) => {
-  s.messages.push({ ...reply, model: s.model });
-  s.emit();
-  await s.tick(0);
-  assert.equal(s.title, "[已交接] fixture");
-  assert.deepEqual(s.calls, ["generate", "prompt", "interrupt", "接棒：fixture", "prompt"]);
-}, undefined, 78));
-
-await checkAsync("stalled peak stays at 1/2, signals manual continuation at 10s and accepts late progress", () => withPeak(async (s) => {
-  s.emit("session.idle");
-  await s.tick(9_999);
-  assert.doesNotMatch(s.title, /手动继续/);
-  await s.tick(1);
-  assert.match(s.title, /手动继续.*提问 1\/2/);
-  assert.equal(await readFile(s.file, "utf8"), "# Summary\n");
-  assert.deepEqual(s.calls, ["generate", "prompt"]);
-  s.messages.push(question("继续"), { ...reply, model: s.model });
   const done = s.wait("done");
+  s.messages.push({ ...reply, model: s.model });
   s.emit();
   await done;
   assert.equal(s.title, "[已交接] fixture");
-  assert.deepEqual(s.calls, ["generate", "prompt", "interrupt", "接棒：fixture", "prompt"]);
+  assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
+  assert.match(await readFile(s.file, "utf8"), /本地恢复记录/);
+}, undefined, 78));
+
+await checkAsync("stalled peak switches at 10s with fallback and ignores late work", () => withPeak(async (s) => {
+  await s.tick(9_999);
+  assert.doesNotMatch(s.title, /已交接/);
+  assert.deepEqual(s.calls, ["prompt"]);
+  const done = s.wait("done");
+  await s.tick(1);
+  await done;
+  assert.equal(s.title, "[已交接] fixture");
+  assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
+  assert.match(await readFile(s.file, "utf8"), /本地恢复记录/);
+  s.messages.push(s.trigger, { ...reply, model: s.model });
+  s.emit();
+  await s.tick(0);
+  assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
 }));
 
-await checkAsync("delivered peak with no reply updates progress but cannot start warmups", () => withPeak(async (s) => {
+await checkAsync("delivered peak with no reply switches at 10s without queuing warmups", () => withPeak(async (s) => {
   s.messages.push(s.trigger);
   s.emit("session.idle");
   await s.tick(0);
-  assert.match(s.title, /提问 1\/2/);
+  assert.deepEqual(s.calls, ["prompt"]);
+  const done = s.wait("done");
   await s.tick(10_000);
-  assert.match(s.title, /手动继续.*提问 1\/2/);
-  assert.deepEqual(s.calls, ["generate", "prompt"]);
+  await done;
+  assert.equal(s.title, "[已交接] fixture");
+  assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
 }, undefined, 12));
 
-await checkAsync("10s check recovers a plugin reply and defers after its stop", () => withPeak(async (s) => {
-  s.messages.push(s.trigger, { ...reply, model: s.model }, { type: "idle", outcome: "succeeded" });
+await checkAsync("10s check recovers a plugin peak reply and switches", () => withPeak(async (s) => {
+  s.messages.push(s.trigger, { ...reply, model: s.model, tokens: { total: 180_000 } }, { type: "idle", outcome: "succeeded" });
+  const done = s.wait("done");
   await s.tick(10_000);
-  assert.match(s.title, /^\[待交接/);
-  assert.equal(s.marker().status, "deferred");
-  s.emit("session.idle");
-  s.emit();
-  await s.tick(10_000);
-  assert.equal(s.marker().status, "deferred");
-  assert.deepEqual(s.calls, ["generate", "prompt"]);
+  await done;
+  assert.equal(s.title, "[已交接] fixture");
+  assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
 }));
 
 await checkAsync("slow peak response is not interrupted or flagged as stalled", () => withPeak(async (s) => {
   const active = { type: "assistant", model: s.model, time: { created: 1 }, content: [] };
   s.messages.push(s.trigger, active);
   await s.tick(10_000);
-  assert.doesNotMatch(s.title, /手动继续/);
-  assert.deepEqual(s.calls, ["generate", "prompt"]);
-  Object.assign(active, reply, { time: { created: 1, completed: 2 } });
-  const deferred = s.wait("deferred");
-  s.emit();
-  await deferred;
   assert.match(s.title, /^\[待交接/);
-  assert.deepEqual(s.calls, ["generate", "prompt"]);
+  assert.deepEqual(s.calls, ["prompt"]);
+  Object.assign(active, reply, { time: { created: 1, completed: 2 }, tokens: { total: 180_000 } });
+  const done = s.wait("done");
+  s.emit();
+  await done;
+  assert.equal(s.title, "[已交接] fixture");
+  assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
 }));
 
-await checkAsync("idle alone recovers a valid reply delivered after the 10s check", () => withPeak(async (s) => {
+await checkAsync("timeout fallback replaces a stale HANDOFF.md and ignores late replies", () => withPeak(async (s) => {
+  await writeFile(s.file, "# Stale handoff\n");
+  await utimes(s.file, new Date(0), new Date(0));
+  const done = s.wait("done");
   await s.tick(10_000);
-  assert.match(s.title, /手动继续/);
-  s.messages.push(s.trigger, { ...reply, model: s.model }, { type: "idle", outcome: "succeeded" });
+  await done;
+  assert.match(await readFile(s.file, "utf8"), /本地恢复记录/);
+  assert.equal(s.marker().handoffSource, "fallback");
+  s.messages.push(s.trigger, { ...reply, model: s.model, tokens: { total: 180_000 } }, { type: "idle", outcome: "succeeded" });
   s.emit("session.idle");
   await s.tick(0);
-  assert.match(s.title, /^\[待交接/);
-  assert.equal(s.marker().status, "deferred");
-  assert.deepEqual(s.calls, ["generate", "prompt"]);
+  assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
 }));
 
-await checkAsync("stale session busy time does not strand a completed peak reply", () => withPeak(async (s, session) => {
+await checkAsync("completed peak reply switches even when busy time is stale", () => withPeak(async (s, session) => {
   const original = session.get;
   session.get = () => ({ ...original(), time: { busy: 100, idle: 0 } });
-  s.messages.push(s.trigger, { ...reply, model: s.model }, { type: "idle", outcome: "succeeded" });
-  const deferred = s.wait("deferred");
+  s.messages.push(s.trigger, { ...reply, model: s.model, tokens: { total: 180_000 } }, { type: "idle", outcome: "succeeded" });
+  const done = s.wait("done");
   s.emit("session.idle");
-  await deferred;
-  assert.match(s.title, /^\[待交接/);
-  assert.deepEqual(s.calls, ["generate", "prompt"]);
+  await done;
+  assert.equal(s.title, "[已交接] fixture");
+  assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
 }));
 
-await checkAsync("expired peak rechecks itself until a late reply arrives", () => withPeak(async (s) => {
-  s.emit("session.idle");
+await checkAsync("expired peak waits for an active tool, then switches without resending", () => withPeak(async (s) => {
+  const tool = { type: "tool", state: { status: "running" } };
+  const active = { type: "assistant", model: s.model, finish: "tool-calls", content: [tool], time: { created: 1 } };
+  s.messages.push(s.trigger, active);
   await s.tick(10_000);
-  assert.match(s.title, /手动继续/);
-  s.messages.push(s.trigger, { ...reply, model: s.model }, { type: "idle", outcome: "succeeded" });
-  const deferred = s.wait("deferred");
-  await s.tick(10_000);
-  await deferred;
-  assert.match(s.title, /^\[待交接/);
-  assert.deepEqual(s.calls, ["generate", "prompt"]);
-  await s.tick(30_000);
-  assert.deepEqual(s.calls, ["generate", "prompt"]);
+  assert.equal(s.marker().status, "priming");
+  assert.deepEqual(s.calls, ["prompt"]);
+  tool.state.status = "completed";
+  Object.assign(active, { finish: "stop", time: { created: 1, completed: 2 } });
+  const done = s.wait("done");
+  s.emit("session.tool.success");
+  await done;
+  assert.equal(s.title, "[已交接] fixture");
+  assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
 }));
 
-await checkAsync("context rejection of a delivered peak cannot stand in for a reply", () => withPeak(async (s) => {
+await checkAsync("context rejection during peak priming switches with fallback", () => withPeak(async (s) => {
   const error = { message: "This session is approaching the context limit of 250K" };
   s.messages.push(s.trigger, { type: "assistant", model: s.model, error }, { type: "idle", outcome: "failed" });
+  const done = s.wait("done");
   s.emit("session.execution.failed", { error });
-  await s.tick(10_000);
-  s.emit("session.idle");
-  await s.tick(0);
-  assert.deepEqual(s.calls, ["generate", "prompt"]);
-  assert.match(s.title, /手动继续.*提问 1\/2/);
-  assert.equal(await readFile(s.file, "utf8"), "# Summary\n");
+  await done;
+  assert.equal(s.title, "[已交接] fixture");
+  assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
+  assert.match(await readFile(s.file, "utf8"), /本地恢复记录/);
 }));
 
 for (const phase of ["update", "create"]) {
-  await checkAsync(`user stop during ${phase} prevents continuation prompt`, () => withPeak(async (s, session) => {
+  await checkAsync(`user stop during ${phase} prevents new session and continuation prompt`, () => withPeak(async (s, session) => {
     const original = session[phase];
     session[phase] = async (input) => {
       const result = original(input);
@@ -690,30 +683,36 @@ for (const phase of ["update", "create"]) {
       }
       return result;
     };
-    s.messages.push(s.trigger, question("继续"), { ...reply, model: s.model });
+    const markerEvent = phase === "create" ? "prompt_failed" : "retry";
+    const stopped = s.wait(markerEvent);
+    s.messages.push(s.trigger, { ...reply, model: s.model, tokens: { total: 180_000 } });
     s.emit();
-    await s.tick(0);
+    await stopped;
+    const expected = phase === "create" ? ["prompt", "interrupt", "接棒：fixture"] : ["prompt", "interrupt"];
+    assert.deepEqual(s.calls, expected);
+    assert.equal(s.marker().status, markerEvent);
+    assert.match(s.title, /^\[待交接/);
     s.emit("session.idle");
     s.emit();
     await s.tick(10_000);
-    const expected = ["generate", "prompt", "interrupt"];
-    if (phase === "create") expected.push("接棒：fixture");
     assert.deepEqual(s.calls, expected);
     assert.match(s.title, /^\[待交接/);
   }));
 }
 
 await checkAsync("manual stop during peak delivery blocks stale events and the timeout", () => withPeak(async (s) => {
-  s.messages.push(s.trigger, { ...reply, model: s.model });
+  s.messages.push(s.trigger, { ...reply, model: s.model, tokens: { total: 180_000 } });
   s.emit();
   s.emit("session.idle");
   await s.tick(10_000);
-  assert.doesNotMatch(s.title, /手动继续/);
-  assert.deepEqual(s.calls, ["generate", "prompt"]);
-  s.messages.push(question("继续"), { ...reply, model: s.model });
+  assert.doesNotMatch(s.title, /手动继续|已交接/);
+  assert.deepEqual(s.calls, ["prompt"]);
+  s.messages.push(question("继续"), { ...reply, model: s.model, tokens: { total: 180_000 } });
+  const done = s.wait("done");
   s.emit();
-  await s.tick(0);
+  await done;
   assert.equal(s.title, "[已交接] fixture");
+  assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
 }, async (s) => {
   s.emit("session.execution.interrupted", { reason: "user" });
   await new Promise(setImmediate);
