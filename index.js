@@ -358,6 +358,8 @@ export function createPlugin(ctx) {
       const waiting = new Map();
       const promptChecks = new Map();
       const awaitingChecks = new Map();
+      const peakActive = new Set();
+      const peakWindowUsed = new Set();
       const highUsage = new Set();
       const noLimitLogged = new Set();
       const excluded = new Set(options.excludedProviderIDs.map((id) => id.toLowerCase()));
@@ -370,7 +372,19 @@ export function createPlugin(ctx) {
       function clearPromptCheck(sessionID) {
         clearTimeout(promptChecks.get(sessionID));
         promptChecks.delete(sessionID);
+        peakActive.delete(sessionID);
+        peakWindowUsed.delete(sessionID);
         clearAwaitingCheck(sessionID);
+      }
+
+      function startPromptCheck(sessionID) {
+        clearTimeout(promptChecks.get(sessionID));
+        const timer = setTimeout(() => {
+          promptChecks.delete(sessionID);
+          void checkSession(sessionID);
+        }, PROMPT_CHECK_MS);
+        timer.unref?.();
+        promptChecks.set(sessionID, timer);
       }
 
       function watchAwaiting(sessionID) {
@@ -385,12 +399,7 @@ export function createPlugin(ctx) {
 
       async function sendPeakPrompt(sessionID, progress) {
         clearPromptCheck(sessionID);
-        const timer = setTimeout(() => {
-          promptChecks.delete(sessionID);
-          void checkSession(sessionID);
-        }, PROMPT_CHECK_MS);
-        timer.unref?.();
-        promptChecks.set(sessionID, timer);
+        startPromptCheck(sessionID);
         try {
           await context.session.prompt({ sessionID, text: PEAK_PROMPT, metadata: { source: TRIGGER_SOURCE }, resume: true });
           log("INFO", "handoff_trigger_queued", { sessionID, ...progress });
@@ -898,15 +907,27 @@ export function createPlugin(ctx) {
               const replied = input && counts.assistants > awaiting.assistants &&
                 conversationCounts(afterInput).assistants > 0;
               const finished = replied && lastReply && lastReply.finish !== "tool-calls";
-              const expired = !promptChecks.has(sessionID);
+              let expired = !promptChecks.has(sessionID);
               const active = hasActiveTool(messages) || unfinishedStep(messages);
               const immediate = existing.status === "priming" || existing.status === "warming";
+              const fatal = reason === "context_limit" || last?.outcome === "failed";
+              const peakTriggered = messages.slice(awaiting.from).some((m) => m.type === "user" && m.metadata?.source === TRIGGER_SOURCE);
+              if (active) peakActive.add(sessionID);
+              if (!expired && peakTriggered) peakWindowUsed.add(sessionID);
+              if (expired && !active && !finished && !fatal && !peakWindowUsed.has(sessionID) &&
+                  (peakTriggered || peakActive.has(sessionID))) {
+                // The prompt can queue behind a running step longer than the send timer;
+                // give it one full window once the session is idle before switching.
+                peakWindowUsed.add(sessionID);
+                peakActive.delete(sessionID);
+                startPromptCheck(sessionID);
+                expired = false;
+              }
               let stalledSwitch = false;
               if (counts.assistants < ASSISTANT_HANDOFF && (!finished || active)) {
                 if (overflow && existing.reason !== reason) await context.storage.set(key, { ...existing, reason });
                 if (active || expired) waiting.set(sessionID, reason);
-                const stalled = !active && (reason === "context_limit" || last?.outcome === "failed" ||
-                  (expired && lastReply?.finish !== "tool-calls"));
+                const stalled = !active && (fatal || (expired && lastReply?.finish !== "tool-calls"));
                 if (stalled && immediate) {
                   stalledSwitch = true;
                 } else {

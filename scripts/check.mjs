@@ -660,6 +660,53 @@ await checkAsync("timeout fallback replaces a stale HANDOFF.md and ignores late 
   assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
 }));
 
+await checkAsync("peak prompt queued past the 10s timer switches after the step ends and keeps model HANDOFF.md", () => withPeak(async (s) => {
+  const step = { type: "assistant", model: s.model, time: { created: 1 }, content: [] };
+  s.messages.push(step);
+  s.emit("session.step.ended");
+  await new Promise(setImmediate);
+  await s.tick(10_000);
+  assert.doesNotMatch(s.title, /已交接/);
+  assert.deepEqual(s.calls, ["prompt"]);
+  Object.assign(step, { finish: "tool-calls", time: { created: 1, completed: 2 } });
+  s.emit("session.step.ended");
+  await new Promise(setImmediate);
+  assert.doesNotMatch(s.title, /已交接/, "step end must not switch before the queued prompt is admitted");
+  assert.deepEqual(s.calls, ["prompt"]);
+  s.messages.push(s.trigger, { ...reply, model: s.model, tokens: { total: 184000 } });
+  await writeFile(s.file, "# Model handoff\n");
+  await utimes(s.file, new Date(Date.now() + 1000), new Date(Date.now() + 1000));
+  const done = s.wait("done");
+  s.emit("session.step.ended");
+  await done;
+  assert.equal(s.title, "[已交接] fixture");
+  assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
+  assert.equal(s.marker().handoffSource, "existing");
+  assert.equal(await readFile(s.file, "utf8"), "# Model handoff\n");
+}));
+
+await checkAsync("late-delivered peak with no reply still switches after a full window", () => withPeak(async (s) => {
+  const step = { type: "assistant", model: s.model, time: { created: 1 }, content: [] };
+  s.messages.push(step);
+  s.emit("session.step.ended");
+  await new Promise(setImmediate);
+  await s.tick(10_000);
+  assert.deepEqual(s.calls, ["prompt"]);
+  Object.assign(step, { finish: "tool-calls", time: { created: 1, completed: 2 } });
+  s.emit("session.step.ended");
+  await new Promise(setImmediate);
+  assert.deepEqual(s.calls, ["prompt"]);
+  s.messages.push(s.trigger);
+  const done = s.wait("done");
+  await s.tick(9_999);
+  assert.deepEqual(s.calls, ["prompt"], "do not switch before the fresh window elapses");
+  await s.tick(1);
+  await done;
+  assert.equal(s.title, "[已交接] fixture");
+  assert.equal(s.marker().handoffSource, "fallback");
+  assert.match(await readFile(s.file, "utf8"), /本地恢复记录/);
+}));
+
 await checkAsync("completed peak reply switches even when busy time is stale", () => withPeak(async (s, session) => {
   const original = session.get;
   session.get = () => ({ ...original(), time: { busy: 100, idle: 0 } });

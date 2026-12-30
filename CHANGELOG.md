@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 2026-12-30 09:20 +08:00 — 修复峰值提示排队超过 10 秒被误判卡死
+
+- 根因：会话 `ses_d3b95d4feffeonoLenP1YT0tiO` 在 08:52:13.745 达到 183K tokens 触发峰值提示，但当时会话正在跑步骤，提示被排队；`sendPeakPrompt` 的 10 秒 `promptChecks` 定时器从发送时就开始计时，08:52:30.817 最后步骤结束、提示 08:52:30.825 才进入历史，期间 `active=false`、`lastReply=undefined`，`expired && lastReply?.finish !== "tool-calls"` 把“模型尚未开始回复”误判为 stalled，提前 interrupt 并按 fallback 覆盖写入本地恢复记录。
+- 修复：新增 `peakActive`/`peakWindowUsed` 与 `startPromptCheck`；峰值提示发出后若会话步骤仍在进行（`peakActive`）或提示刚送达，10 秒计时器到期时只要会话空闲、未回复、非致命错误且本窗口未用过，就重开一个完整 10 秒等待窗口，再决定是否切换；`context_limit` 与失败的 `last.outcome === "failed"` 仍立即判 stalled；空闲场景原有 10 秒兜底回退不变。`clearPromptCheck` 同步清理新状态。
+- 验证：`node scripts/check.mjs` 58 项全部通过（新增：步骤跨过 10 秒计时器结束后提示送达并回复、保留模型 `HANDOFF.md`；过期送达但无回复时重开窗口满 10 秒才 fallback 切换）；隔离宿主 `e2e.mjs` 的 `trigger`、`restart`、`default` 全部通过。未重载真实宿主。
+
 ## 2026-12-29 23:12 +08:00 — 逻辑审查修复：保留交接标记字段与 deferred 重入
 
 - 切换途中、deferred、失败重试和 `started` 标记重写时保留既有字段（`at`/`peakPromptAt`/`readyToSwitch`/`triggerCount` 等），避免峰值提示后模型写入的 `HANDOFF.md` 因 `peakPromptAt` 丢失被本地恢复记录覆盖；`started` 标记沿用已有 `at`。
