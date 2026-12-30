@@ -707,6 +707,27 @@ await checkAsync("late-delivered peak with no reply still switches after a full 
   assert.match(await readFile(s.file, "utf8"), /本地恢复记录/);
 }));
 
+await checkAsync("stale snapshot check that outlives the 10s timer does not interrupt an active step", () => withPeak(async (s, session) => {
+  const original = session.get;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  session.get = () => {
+    s.signal("stalled");
+    return gate.then(() => original());
+  };
+  s.emit("session.step.ended");
+  await s.wait("stalled");
+  const step = { type: "assistant", model: s.model, time: { created: 1 }, content: [] };
+  s.messages.push(step);
+  s.emit("session.step.ended");
+  await s.tick(10_000);
+  release();
+  for (let i = 0; i < 20; i++) await new Promise(setImmediate);
+  assert.deepEqual(s.calls, ["prompt"]);
+  assert.match(s.title, /^\[待交接/);
+  assert.equal(s.marker().status, "priming");
+}));
+
 await checkAsync("completed peak reply switches even when busy time is stale", () => withPeak(async (s, session) => {
   const original = session.get;
   session.get = () => ({ ...original(), time: { busy: 100, idle: 0 } });

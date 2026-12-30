@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 2026-12-30 15:36 +08:00 — 修复旧快照跨过 10 秒等待导致进行中步骤被误中断
+
+- 根因：会话 `ses_d3a726561ffegcjp3uDycuk26m` 的源会话在峰值提示发出后，某次 `checkSession` 读到不含新步骤（759 尚未创建）的旧快照，随后在 `model.list` 等 await 上耗时约 10 秒；期间 10 秒定时器删除 `promptChecks`，该次检查醒来后用旧快照得出 `expired=true`、`active=false`、`lastReply` 仍是旧回复，误判 stalled 并 interrupt 正在生成的步骤，按 fallback 覆盖 `HANDOFF.md`。
+- 修复：`awaiting` 判定前重读一次 `context.session.context` 更新 `messages`/`counts`/`last`，再计算 `active`/`finished`/`stalled`；过期状态改由定时器显式维护（`promptExpired` Set），不再用 `!promptChecks.has()` 推断；重开等待窗口与 `clearPromptCheck` 时同步重置。
+- 验证：`node scripts/check.mjs` 59 项全部通过（新增：旧快照检查卡在 await 期间推入未完成步骤且 10 秒定时器到期，释放后不 interrupt、保持 `priming`）；隔离宿主 `e2e.mjs` 的 `trigger`、`restart`、`default` 全部通过。未重载真实宿主。
+
 ## 2026-12-30 09:20 +08:00 — 修复峰值提示排队超过 10 秒被误判卡死
 
 - 根因：会话 `ses_d3b95d4feffeonoLenP1YT0tiO` 在 08:52:13.745 达到 183K tokens 触发峰值提示，但当时会话正在跑步骤，提示被排队；`sendPeakPrompt` 的 10 秒 `promptChecks` 定时器从发送时就开始计时，08:52:30.817 最后步骤结束、提示 08:52:30.825 才进入历史，期间 `active=false`、`lastReply=undefined`，`expired && lastReply?.finish !== "tool-calls"` 把“模型尚未开始回复”误判为 stalled，提前 interrupt 并按 fallback 覆盖写入本地恢复记录。

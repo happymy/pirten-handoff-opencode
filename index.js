@@ -357,6 +357,7 @@ export function createPlugin(ctx) {
       const recheck = new Map();
       const waiting = new Map();
       const promptChecks = new Map();
+      const promptExpired = new Set();
       const awaitingChecks = new Map();
       const peakActive = new Set();
       const peakWindowUsed = new Set();
@@ -372,6 +373,7 @@ export function createPlugin(ctx) {
       function clearPromptCheck(sessionID) {
         clearTimeout(promptChecks.get(sessionID));
         promptChecks.delete(sessionID);
+        promptExpired.delete(sessionID);
         peakActive.delete(sessionID);
         peakWindowUsed.delete(sessionID);
         clearAwaitingCheck(sessionID);
@@ -379,8 +381,10 @@ export function createPlugin(ctx) {
 
       function startPromptCheck(sessionID) {
         clearTimeout(promptChecks.get(sessionID));
+        promptExpired.delete(sessionID);
         const timer = setTimeout(() => {
           promptChecks.delete(sessionID);
+          promptExpired.add(sessionID);
           void checkSession(sessionID);
         }, PROMPT_CHECK_MS);
         timer.unref?.();
@@ -881,7 +885,7 @@ export function createPlugin(ctx) {
             if (existing && !["started", "deferred", "snapshot", "priming", "warming", "retry", "settling"].includes(existing.status)) return;
             if (fill.totalTokens >= WARN_TOKENS) highUsage.add(sessionID);
             else if (fill.totalTokens) highUsage.delete(sessionID);
-            const counts = conversationCounts(messages);
+            let counts = conversationCounts(messages);
             if (existing?.status === "retry" && existing.step === (fill.message.id ?? counts.assistants)) return;
             const sessionInfo = await context.session.get({ sessionID });
             const overflow = rejected || isContextLimitError(fill.message.error);
@@ -891,10 +895,21 @@ export function createPlugin(ctx) {
             else if (!reason || reason === "turns") {
               reason = handoffReason(messages, fill.totalTokens, ratio, options.threshold, counts.assistants) ?? reason;
             }
-            const last = messages.at(-1);
             const awaiting = existing?.awaiting;
+            let last = messages.at(-1);
             if (awaiting) {
               const key = handoffKey(sessionID);
+              // Earlier awaits can outlive the snapshot; re-read before judging stalled.
+              try {
+                const latest = await context.session.context({ sessionID });
+                if (Array.isArray(latest)) {
+                  messages = latest;
+                  counts = conversationCounts(messages);
+                }
+              } catch (error) {
+                log("WARN", "session_context_failed", { sessionID, error: safeError(error) });
+              }
+              last = messages.at(-1);
               if (stopped || recheck.get(sessionID)?.stopped || (messages.length > awaiting.from && last?.outcome === "interrupted")) {
                 clearPromptCheck(sessionID);
                 await context.storage.set(key, { ...existing, awaiting: { ...awaiting, paused: true, from: messages.length } });
@@ -907,7 +922,7 @@ export function createPlugin(ctx) {
               const replied = input && counts.assistants > awaiting.assistants &&
                 conversationCounts(afterInput).assistants > 0;
               const finished = replied && lastReply && lastReply.finish !== "tool-calls";
-              let expired = !promptChecks.has(sessionID);
+              let expired = promptExpired.has(sessionID);
               const active = hasActiveTool(messages) || unfinishedStep(messages);
               const immediate = existing.status === "priming" || existing.status === "warming";
               const fatal = reason === "context_limit" || last?.outcome === "failed";
