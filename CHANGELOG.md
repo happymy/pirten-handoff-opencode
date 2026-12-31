@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 2026-12-31 23:00 +08:00 — 自动恢复不得丢失任务目标或覆盖有效交接单
+
+- 根因：`fallbackHandoff` 不提取用户消息，目标段只写「具体要求与验收口径待核对」占位句；有效 `HANDOFF.md` 保留条件仅覆盖 78 次快照和峰值提示后的 mtime，旧自动恢复模板或过期文件可能被误判为有效，而新任务又可能因继承旧任务要求被旧 `HANDOFF.md` 挡住。
+- 修复：新增 `extractUserRequirements`，过滤插件提示、重复项和常见凭据后提取用户原话；恢复记录优先写入用户要求，无要求时明确提示先向用户确认。新增 `HANDOFF.task.md`，以标记块跨会话继承旧要求并追加新纠正。模型摘要须包含五个二级标题、目标段有实质内容且不含占位句，否则记 `handoff_generate_rejected` 并回退恢复记录；恢复记录另追加缺失的用户原始要求。`shouldKeepExistingHandoff` 仅对本会话新提取的要求做内容匹配（无新用户文本时沿用任务文件），并排除旧自动恢复模板；写入后回读校验，不一致记 `handoff_verify_failed`。
+- 验证：`node scripts/check.mjs` 69 项全部通过；隔离宿主 `e2e.mjs` 的 `trigger`、`restart`、`default` 全部通过。未重载真实宿主。
+
 ## 2026-12-30 15:36 +08:00 — 修复旧快照跨过 10 秒等待导致进行中步骤被误中断
 
 - 根因：会话 `ses_d3a726561ffegcjp3uDycuk26m` 的源会话在峰值提示发出后，某次 `checkSession` 读到不含新步骤（759 尚未创建）的旧快照，随后在 `model.list` 等 await 上耗时约 10 秒；期间 10 秒定时器删除 `promptChecks`，该次检查醒来后用旧快照得出 `expired=true`、`active=false`、`lastReply` 仍是旧回复，误判 stalled 并 interrupt 正在生成的步骤，按 fallback 覆盖 `HANDOFF.md`。

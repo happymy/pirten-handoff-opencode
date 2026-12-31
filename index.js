@@ -270,7 +270,151 @@ function stripCodeFence(text) {
   return body ? `${body}\n` : "";
 }
 
-function fallbackHandoff({ sessionID, title, providerID, modelID, totalTokens, limit, ratio, reason, messages = [] }) {
+const HANDOFF_HEADINGS = [
+  "## 任务目标与验收口径",
+  "## 已完成改动",
+  "## 已验证状态",
+  "## 下一步立刻执行",
+  "## 关键约束与已排雷事项",
+];
+const TASK_FILE = "HANDOFF.task.md";
+const REQUIREMENT_START = "<!-- pirten-handoff:requirement:start -->";
+const REQUIREMENT_END = "<!-- pirten-handoff:requirement:end -->";
+const REQUIREMENT_MESSAGE_LIMIT = 20;
+const REQUIREMENT_CHAR_LIMIT = 1200;
+const REQUIREMENT_TOTAL_LIMIT = 8000;
+const REQUIREMENT_DISPLAY_LIMIT = 8000;
+
+function normalizeText(text) {
+  return String(text || "").replace(/\s+/g, " ").trim();
+}
+
+function extractUserRequirements(messages) {
+  const items = [];
+  const seen = new Set();
+  let total = 0;
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (message?.type !== "user" || PLUGIN_SOURCES.has(message.metadata?.source)) continue;
+    const raw = typeof message.text === "string" ? message.text.trim() : "";
+    if (!raw || raw === HANDOFF_PROMPT || raw === PEAK_PROMPT) continue;
+    if (raw.startsWith(`[${SERVICE}]`)) continue;
+    let text = redact(raw).replace(/\r\n?/g, "\n").trim();
+    if (!text) continue;
+    if (text.length > REQUIREMENT_CHAR_LIMIT) text = `${text.slice(0, REQUIREMENT_CHAR_LIMIT)}\n…（已截断）`;
+    const key = normalizeText(text);
+    if (!key || seen.has(key)) continue;
+    if (items.length >= REQUIREMENT_MESSAGE_LIMIT || total + text.length > REQUIREMENT_TOTAL_LIMIT) break;
+    seen.add(key);
+    items.push(text);
+    total += text.length;
+  }
+  return items;
+}
+
+function parseTaskRequirements(text) {
+  const items = [];
+  const pattern = /<!--\s*pirten-handoff:requirement:start\s*-->([\s\S]*?)<!--\s*pirten-handoff:requirement:end\s*-->/g;
+  let match;
+  while ((match = pattern.exec(String(text || "")))) {
+    const item = match[1].trim();
+    if (item) items.push(item);
+  }
+  return items;
+}
+
+function renderTaskFile(items) {
+  const blocks = items.map((text, index) => [
+    `## 用户原话 ${index + 1}`,
+    "",
+    REQUIREMENT_START,
+    text,
+    REQUIREMENT_END,
+  ].join("\n"));
+  return [
+    "# 任务目标（用户原始要求）",
+    "",
+    "> 本文件由 pirten-handoff 独立保存，自动恢复记录不得替代或清空。",
+    "",
+    blocks.join("\n\n"),
+    "",
+  ].join("\n");
+}
+
+function mergeTaskRequirements(existingText, newItems = []) {
+  const existing = String(existingText || "");
+  const items = parseTaskRequirements(existing);
+  if (!items.length && existing.trim()) items.push(existing.trim());
+  const seen = new Set(items.map(normalizeText));
+  let changed = false;
+  for (const item of newItems) {
+    const key = normalizeText(item);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    items.push(item);
+    changed = true;
+  }
+  if (!items.length) return { items: [], changed: false, text: existing };
+  const text = renderTaskFile(items);
+  return { items, changed: changed || text !== existing, text };
+}
+
+function quoteRequirements(items) {
+  return items.map((text) => String(text).split(/\r?\n/).map((line) => (line.trim() ? `> ${line}` : ">")).join("\n")).join("\n>\n");
+}
+
+function isAutoRecoveryHandoff(text) {
+  return /^>\s*(?:服务端已报告上下文上限，)?(?:以下为)?本地恢复记录/m.test(String(text || ""));
+}
+
+function shouldKeepExistingHandoff({ existingText, mtimeMs, requirements = [], marker, startedAt, reason }) {
+  if (!String(existingText || "").trim() || isAutoRecoveryHandoff(existingText)) return false;
+  if (reason === "turns" || !requirements.length) return true;
+  const present = normalizeText(existingText);
+  if (requirements.some((item) => {
+    const key = normalizeText(item);
+    return key.length >= 4 && present.includes(key);
+  })) return true;
+  const cutoff = marker?.peakPromptAt ?? marker?.at ?? startedAt;
+  return typeof mtimeMs === "number" && mtimeMs >= cutoff;
+}
+
+function handoffGoalSection(text) {
+  const match = String(text || "").match(/^## 任务目标与验收口径\s*\r?\n/m);
+  if (!match) return "";
+  const start = match.index + match[0].length;
+  const rest = text.slice(start);
+  const next = rest.search(/^##\s/m);
+  return (next >= 0 ? rest.slice(0, next) : rest).trim();
+}
+
+function isValidModelSummary(text) {
+  const value = String(text || "").trim();
+  if (!value) return false;
+  const lines = value.split(/\r?\n/).map((line) => line.trim());
+  if (!HANDOFF_HEADINGS.every((heading) => lines.includes(heading))) return false;
+  const goal = handoffGoalSection(value);
+  if (!goal || goal.replace(/\s+/g, "").length < 8) return false;
+  if (/具体要求与验收口径待核对/.test(value)) return false;
+  if (/任务标题：[^\n]*待核对/.test(value)) return false;
+  return true;
+}
+
+function ensureRequirementsInHandoff(content, requirements) {
+  if (!requirements?.length) return content;
+  const present = normalizeText(content);
+  const missing = requirements.filter((item) => !present.includes(normalizeText(item)));
+  if (!missing.length) return content;
+  const block = `\n\n### 用户原始要求（插件保留）\n\n${quoteRequirements(missing)}\n\n完整记录见 ${TASK_FILE}。\n`;
+  const match = content.match(/^## 任务目标与验收口径\s*\r?\n/m);
+  if (!match) return `${content.replace(/\s+$/, "")}${block}\n`;
+  const start = match.index + match[0].length;
+  const rest = content.slice(start);
+  const next = rest.search(/^##\s/m);
+  const at = next >= 0 ? start + next : content.length;
+  return `${content.slice(0, at).replace(/\s+$/, "")}${block}\n${content.slice(at)}`;
+}
+
+function fallbackHandoff({ sessionID, title, providerID, modelID, totalTokens, limit, ratio, reason, messages = [], requirements = [] }) {
   const files = new Set();
   let completed = 0;
   let failed = 0;
@@ -285,19 +429,41 @@ function fallbackHandoff({ sessionID, title, providerID, modelID, totalTokens, l
       if (part.state?.status === "error") failed++;
     }
   }
+  const passed = (Array.isArray(requirements) ? requirements : []).filter((item) => typeof item === "string" && item.trim());
+  const stored = passed.length ? passed : extractUserRequirements(messages);
+  let goal;
+  if (stored.length) {
+    const display = [];
+    let chars = 0;
+    for (const item of stored) {
+      const clipped = item.length > REQUIREMENT_DISPLAY_LIMIT ? `${item.slice(0, REQUIREMENT_DISPLAY_LIMIT)}…` : item;
+      if (display.length && chars + clipped.length > REQUIREMENT_DISPLAY_LIMIT) break;
+      display.push(clipped);
+      chars += clipped.length;
+    }
+    goal = [
+      `以下为用户原始要求（已过滤常见凭据，完整记录见 ${TASK_FILE}）：`,
+      "",
+      quoteRequirements(display),
+      ...(display.length < stored.length ? ["", `> 其余要求见 ${TASK_FILE}。`] : []),
+    ].join("\n");
+  } else {
+    goal = `当前会话未能提取用户原始要求，且未找到 ${TASK_FILE}。接手前必须先向用户确认任务目标、验收标准和禁止事项，不得仅凭自动恢复记录推断。`;
+  }
   return [
     "# HANDOFF",
     "",
     reason === "context_limit" ? "> 服务端已报告上下文上限，以下为本地恢复记录。" : "> 以下为本地恢复记录（高上下文直接本地生成或未生成模型摘要）。",
     "",
     `- 原会话: ${sessionID}`,
+    `- 任务标题: ${redact(title || sessionID).replace(/[\r\n]+/g, " ").slice(0, 120)}`,
     `- 模型: ${providerID}/${modelID}`,
     totalTokens ? `- 上下文用量: ${totalTokens} / ${limit} (${(ratio * 100).toFixed(1)}%)` : "- 上下文用量: 未返回",
     `- 生成时间: ${new Date().toISOString()}`,
     "",
     "## 任务目标与验收口径",
     "",
-    `任务标题：${redact(title || sessionID).replace(/[\r\n]+/g, " ").slice(0, 120)}。具体要求与验收口径待核对。`,
+    goal,
     "",
     "## 已完成改动",
     "",
@@ -313,7 +479,7 @@ function fallbackHandoff({ sessionID, title, providerID, modelID, totalTokens, l
     "",
     "## 关键约束与已排雷事项",
     "",
-    "未复制原始对话、命令或工具输出。不要读取 OpenCode 配置文件。",
+    `仅保留用户原始要求并过滤常见凭据，未复制助手对话、命令或工具输出。不要读取 OpenCode 配置文件。原始要求另存于 ${TASK_FILE}。`,
     `接棒提示：${HANDOFF_PROMPT}`,
     "",
   ].join("\n");
@@ -669,7 +835,15 @@ export function createPlugin(ctx) {
         let source = existing?.handoffSource;
         const afterPeak = peakReady || existing?.status === "priming" || existing?.status === "warming";
         if (canSwitch || !continuing) {
-          let content;
+          const handoffPath = path.join(targetDir, "HANDOFF.md");
+          const taskPath = path.join(targetDir, TASK_FILE);
+          let existingTask = "";
+          try {
+            existingTask = await readFile(taskPath, "utf8");
+          } catch {}
+          const extracted = extractUserRequirements(messages);
+          const task = mergeTaskRequirements(existingTask, extracted);
+          let content = "";
           if (!afterPeak && reason !== "context_limit" && totalTokens < LOCAL_ONLY_TOKENS &&
               !(canSwitch && (reason === "tokens" || reason === "ratio"))) {
             try {
@@ -677,59 +851,82 @@ export function createPlugin(ctx) {
                 context.session.generate({ sessionID, prompt: HANDOFF_GENERATION_PROMPT }),
                 GENERATE_TIMEOUT_MS,
               );
-              content = redact(stripCodeFence(generated?.text));
+              const candidate = redact(stripCodeFence(generated?.text));
+              if (isValidModelSummary(candidate)) {
+                content = ensureRequirementsInHandoff(candidate, task.items);
+              } else {
+                log("WARN", "handoff_generate_rejected", { sessionID, reason: candidate.trim() ? "invalid_summary" : "empty" });
+              }
             } catch {
               log("WARN", "handoff_generate_failed", { sessionID });
             }
           }
           if (canSwitch && await changedDuringSwitch(false)) return;
+          if (task.text && task.changed) {
+            try {
+              await mkdir(targetDir, { recursive: true });
+              await writeFile(taskPath, task.text, "utf8");
+              log("INFO", "handoff_task_written", { sessionID, requirements: task.items.length });
+            } catch (error) {
+              log("WARN", "handoff_task_write_failed", { sessionID, error: safeError(error) });
+            }
+          }
           source = content ? "model" : "fallback";
           if (!content) {
-            content = fallbackHandoff({
-              sessionID,
-              title: oldTitle,
-              reason,
-              messages,
-              providerID: model.providerID,
-              modelID: model.id,
-              totalTokens,
-              limit: limit.value,
-              ratio,
-            });
-            log("WARN", "handoff_generate_fallback", { sessionID, reason });
-          }
-
-          const handoffPath = path.join(targetDir, "HANDOFF.md");
-          if (source === "fallback" && (reason === "turns" || afterPeak)) {
             let existingText = "";
-            let keep = reason === "turns";
+            let mtimeMs;
             try {
               existingText = await readFile(handoffPath, "utf8");
-              if (!keep) {
-                keep = (await stat(handoffPath)).mtimeMs >= (existing?.peakPromptAt ?? existing?.at ?? startedAt);
-              }
+              mtimeMs = (await stat(handoffPath)).mtimeMs;
             } catch {}
-            if (existingText.trim() && keep) {
+            const currentRequirements = extracted.length ? extracted : task.items;
+            if (shouldKeepExistingHandoff({ existingText, mtimeMs, requirements: currentRequirements, marker: existing, startedAt, reason })) {
               source = "existing";
-              log("INFO", "handoff_snapshot_kept", { sessionID, reason });
+              log("INFO", "handoff_snapshot_kept", { sessionID, reason, existing: "valid" });
+            } else {
+              content = fallbackHandoff({
+                sessionID,
+                title: oldTitle,
+                reason,
+                messages,
+                requirements: task.items,
+                providerID: model.providerID,
+                modelID: model.id,
+                totalTokens,
+                limit: limit.value,
+                ratio,
+              });
+              log("WARN", "handoff_generate_fallback", { sessionID, reason });
             }
           }
           if (source !== "existing") {
             const tempPath = `${handoffPath}.${startedAt}.tmp`;
+            const expected = content.slice(0, 200_000);
             try {
               await mkdir(targetDir, { recursive: true });
-              await writeFile(tempPath, content.slice(0, 200_000), { encoding: "utf8", flag: "wx" });
+              await writeFile(tempPath, expected, { encoding: "utf8", flag: "wx" });
               try {
                 await rename(tempPath, handoffPath);
               } catch (error) {
                 await rm(tempPath, { force: true });
                 throw error;
               }
-              log("INFO", "handoff_written", {
-                sessionID,
-                source,
-                bytes: Buffer.byteLength(content.slice(0, 200_000), "utf8"),
-              });
+              let written = "";
+              try {
+                written = await readFile(handoffPath, "utf8");
+              } catch {}
+              if (written !== expected) {
+                log("ERROR", "handoff_verify_failed", {
+                  sessionID,
+                  source,
+                  expectedBytes: Buffer.byteLength(expected, "utf8"),
+                  actualBytes: Buffer.byteLength(written, "utf8"),
+                });
+                return failed();
+              }
+              const bytes = Buffer.byteLength(expected, "utf8");
+              log("INFO", "handoff_written", { sessionID, source, bytes });
+              log("INFO", "handoff_verified", { sessionID, source, bytes });
             } catch (error) {
               log("ERROR", "handoff_write_failed", { sessionID, code: error?.code });
               return failed();
@@ -784,7 +981,7 @@ export function createPlugin(ctx) {
         }
 
         const notifyTarget = newSessionID;
-        const bodyParts = [source === "existing" ? "已保留模型写入的 HANDOFF.md" : "HANDOFF.md 已写入项目根目录", "已新建接棒会话并发送固定句"];
+        const bodyParts = [source === "existing" ? "已保留有效的 HANDOFF.md" : "HANDOFF.md 已写入项目根目录", "已新建接棒会话并发送固定句"];
         if (source === "fallback") bodyParts.push("使用本地恢复记录，需核对进度");
         if (totalTokens) bodyParts.push(`上下文 ${Math.round(ratio * 100)}%`);
         try {
@@ -1069,5 +1266,12 @@ export const __test = {
   resolveLimit,
   stripCodeFence,
   fallbackHandoff,
+  extractUserRequirements,
+  mergeTaskRequirements,
+  parseTaskRequirements,
+  isAutoRecoveryHandoff,
+  shouldKeepExistingHandoff,
+  isValidModelSummary,
+  ensureRequirementsInHandoff,
   withTimeout,
 };

@@ -20,6 +20,13 @@ const {
   resolveLimit,
   stripCodeFence,
   fallbackHandoff,
+  extractUserRequirements,
+  mergeTaskRequirements,
+  parseTaskRequirements,
+  isAutoRecoveryHandoff,
+  shouldKeepExistingHandoff,
+  isValidModelSummary,
+  ensureRequirementsInHandoff,
   withTimeout,
 } = __test;
 
@@ -163,21 +170,88 @@ check("fallbackHandoff includes template headings and fixed prompt", () => {
     assert.ok(text.includes(heading), `missing ${heading}`);
   }
   assert.ok(text.includes(HANDOFF_PROMPT));
+  assert.ok(!text.includes("具体要求与验收口径待核对"));
 });
 
-check("local recovery summarizes progress without raw conversation or tool input", () => {
+check("local recovery keeps user requirements and excludes assistant/tool content", () => {
   const text = fallbackHandoff({ sessionID: "ses_x", title: "Example task", reason: "context_limit", messages: [
-    { type: "user", text: "PRIVATE-INPUT" },
+    { type: "user", text: "Fix the widget and keep CSV compatible" },
     { type: "assistant", snapshot: { files: ["src/main.js"] }, content: [
+      { type: "text", text: "PRIVATE-ASSISTANT" },
       { type: "tool", state: { status: "completed", input: { command: "PRIVATE-COMMAND" } } },
     ] },
   ] });
   assert.ok(text.includes("Example task") && text.includes("src/main.js"));
+  assert.ok(text.includes("Fix the widget and keep CSV compatible"));
   assert.ok(!text.includes("PRIVATE-") && !text.includes("0.0%"));
+});
+
+check("extractUserRequirements filters plugin prompts, duplicates and secrets", () => {
+  const items = extractUserRequirements([
+    { type: "user", text: "原始目标 6083" },
+    { type: "user", text: HANDOFF_PROMPT },
+    { type: "user", text: "硬约束：CSV 兼容" },
+    { type: "user", text: "原始目标 6083" },
+    { type: "user", text: "插件消息", metadata: { source: "pirten-handoff-trigger" } },
+    { type: "user", text: "[pirten-handoff] 已到达上下文峰值，立即 handoff，开启新会话。" },
+    { type: "user", text: "token=abc12345 后续纠正" },
+  ]);
+  assert.deepEqual(items, ["原始目标 6083", "硬约束：CSV 兼容", "token=[REDACTED]"]);
+});
+
+check("fallbackHandoff without requirements states the missing goal instead of a placeholder", () => {
+  const text = fallbackHandoff({ sessionID: "ses_x", title: "t", providerID: "pirten", modelID: "m", messages: [{ type: "assistant", content: [] }] });
+  assert.ok(!text.includes("具体要求与验收口径待核对"));
+  assert.match(text, /未能提取用户原始要求/);
+});
+
+check("isValidModelSummary requires five headings and a substantive non-placeholder goal", () => {
+  const good = [
+    "## 任务目标与验收口径", "", "修复自动交接并保留用户原始要求。", "",
+    "## 已完成改动", "", "- a", "",
+    "## 已验证状态", "", "- 未验证", "",
+    "## 下一步立刻执行", "", "- 测试", "",
+    "## 关键约束与已排雷事项", "", "- 不读数据库",
+  ].join("\n");
+  assert.equal(isValidModelSummary(good), true);
+  assert.equal(isValidModelSummary(good.replace("修复自动交接并保留用户原始要求。", "")), false);
+  assert.equal(isValidModelSummary(good.replace("修复自动交接并保留用户原始要求。", "具体要求与验收口径待核对。")), false);
+  assert.equal(isValidModelSummary(good.replace("## 关键约束与已排雷事项", "## 其他")), false);
+});
+
+check("mergeTaskRequirements preserves earlier requirements and appends new corrections", () => {
+  const first = mergeTaskRequirements("", ["原始要求 A", "硬约束 B"]);
+  assert.deepEqual(first.items, ["原始要求 A", "硬约束 B"]);
+  assert.equal(parseTaskRequirements(first.text).length, 2);
+  const second = mergeTaskRequirements(first.text, ["硬约束 B", "后续纠正 C"]);
+  assert.deepEqual(second.items, ["原始要求 A", "硬约束 B", "后续纠正 C"]);
+  const third = mergeTaskRequirements(second.text, ["硬约束 B"]);
+  assert.equal(third.changed, false);
+  assert.equal(isAutoRecoveryHandoff(first.text), false);
+  assert.equal(isAutoRecoveryHandoff("> 以下为本地恢复记录（测试）。\n"), true);
+  const withGoal = "## 任务目标与验收口径\n\n已有目标。\n\n## 已完成改动\n\n- a";
+  const ensured = ensureRequirementsInHandoff(withGoal, ["原始要求 A"]);
+  assert.ok(ensured.includes("原始要求 A") && ensured.includes("已有目标"));
+  assert.equal(ensureRequirementsInHandoff(ensured, ["原始要求 A"]), ensured);
+});
+
+check("shouldKeepExistingHandoff protects valid task bodies but not old recovery templates", () => {
+  const marker = { at: 1000 };
+  assert.equal(shouldKeepExistingHandoff({ existingText: "# HANDOFF\n\n> 以下为本地恢复记录（旧）。\n", mtimeMs: 9999 }), false);
+  assert.equal(shouldKeepExistingHandoff({ existingText: "# Real handoff\n\n硬约束：CSV 兼容\n", mtimeMs: 1, requirements: ["硬约束：CSV 兼容"], marker, startedAt: 2000 }), true);
+  assert.equal(shouldKeepExistingHandoff({ existingText: "# Real handoff\n\n目标\n", mtimeMs: 1500, requirements: ["新的任务"], marker, startedAt: 2000 }), true);
+  assert.equal(shouldKeepExistingHandoff({ existingText: "# Old task\n", mtimeMs: 1, requirements: ["新的任务"], marker, startedAt: 2000 }), false);
 });
 
 const question = (text) => ({ type: "user", text });
 const reply = { type: "assistant", finish: "stop", content: [{ type: "text", text: "ok" }] };
+const goodSummary = (goal = "fixture task goal") => [
+  "## 任务目标与验收口径", "", goal, "",
+  "## 已完成改动", "", "- mock", "",
+  "## 已验证状态", "", "- unverified", "",
+  "## 下一步立刻执行", "", "- run checks", "",
+  "## 关键约束与已排雷事项", "", "- keep requirements",
+].join("\n");
 const replies = (n) => Array(n).fill(reply);
 
 check("the 79th successful assistant reply triggers handoff independently of tool count and usage", () => {
@@ -391,7 +465,7 @@ async function checkSnapshotUpgrade(trigger) {
       generate() {
         titleAtSummary = titles.at(-1);
         summaries.push(interruptions.length);
-        return { text: "# Test summary" };
+        return { text: goodSummary("fixture task goal") };
       },
       create: () => ({ id: "next" }),
       prompt: (input) => prompts.push(input),
@@ -437,7 +511,9 @@ async function checkSnapshotUpgrade(trigger) {
     assert.ok(system[0].text.includes("允许用户开启多个相互独立的顶层会话"));
     assert.ok(system[0].text.includes("禁止创建、调用或继续使用任何子代理、子会话"));
     await firstSave;
-    assert.equal(await readFile(path.join(directory, "HANDOFF.md"), "utf8"), "# Test summary\n");
+    const snapshotText = await readFile(path.join(directory, "HANDOFF.md"), "utf8");
+    assert.ok(snapshotText.includes("fixture task goal"));
+    assert.ok(snapshotText.includes("> one"));
     assert.deepEqual(interruptions, [], "78 turns alone must not interrupt the session");
     assert.deepEqual(prompts, [], "78 turns alone must not send any prompt");
     assert.equal(storage.get(`handoff/${sessionID}`).status, "snapshot");
@@ -453,8 +529,13 @@ async function checkSnapshotUpgrade(trigger) {
     assert.deepEqual(interruptions, [{ sessionID, resume: false }]);
     assert.deepEqual(prompts, [{ sessionID: "next", text: HANDOFF_PROMPT }]);
     const handoffText = await readFile(path.join(directory, "HANDOFF.md"), "utf8");
-    if (tokenTrigger) assert.match(handoffText, /本地恢复记录/);
-    else assert.equal(handoffText, "# Test summary\n");
+    if (tokenTrigger) {
+      assert.ok(handoffText.includes("fixture task goal"), "valid snapshot is preserved over fallback recovery");
+      assert.equal(storage.get(`handoff/${sessionID}`).handoffSource, "existing");
+    } else {
+      assert.ok(handoffText.includes("fixture task goal"));
+      assert.ok(handoffText.includes("> one"));
+    }
   } finally {
     dispose();
     await rm(directory, { recursive: true, force: true });
@@ -489,7 +570,7 @@ async function withHandoff(run) {
     get: () => ({ location, model, title: state.title }),
     update({ title }) { state.title = title; },
     interrupt() { calls.push("interrupt"); return { interrupted: true }; },
-    generate() { calls.push("generate"); return { text: "# Summary" }; },
+    generate() { calls.push("generate"); return { text: goodSummary() }; },
     create({ title }) { calls.push(title); return { id: "next" }; },
     prompt() { calls.push("prompt"); },
   };
@@ -646,18 +727,33 @@ await checkAsync("slow peak response is not interrupted or flagged as stalled", 
   assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
 }));
 
-await checkAsync("timeout fallback replaces a stale HANDOFF.md and ignores late replies", () => withPeak(async (s) => {
-  await writeFile(s.file, "# Stale handoff\n");
+await checkAsync("timeout fallback replaces an old recovery template and ignores late replies", () => withPeak(async (s) => {
+  await writeFile(s.file, "# HANDOFF\n\n> 以下为本地恢复记录（旧）。\n\n## 任务目标与验收口径\n\n任务标题：旧。具体要求与验收口径待核对。\n");
   await utimes(s.file, new Date(0), new Date(0));
   const done = s.wait("done");
   await s.tick(10_000);
   await done;
-  assert.match(await readFile(s.file, "utf8"), /本地恢复记录/);
+  const text = await readFile(s.file, "utf8");
+  assert.match(text, /本地恢复记录/);
+  assert.ok(text.includes("> task"));
+  assert.ok(!text.includes("具体要求与验收口径待核对"));
   assert.equal(s.marker().handoffSource, "fallback");
   s.messages.push(s.trigger, { ...reply, model: s.model, tokens: { total: 180_000 } }, { type: "idle", outcome: "succeeded" });
   s.emit("session.idle");
   await s.tick(0);
   assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
+}));
+
+await checkAsync("timeout fallback preserves a valid HANDOFF.md with current user requirements", () => withPeak(async (s) => {
+  const valid = "# HANDOFF\n\n## 任务目标与验收口径\n\n> task\n\n## 下一步立刻执行\n\n- done\n";
+  await writeFile(s.file, valid);
+  await utimes(s.file, new Date(0), new Date(0));
+  const done = s.wait("done");
+  await s.tick(10_000);
+  await done;
+  assert.equal(await readFile(s.file, "utf8"), valid);
+  assert.equal(s.marker().handoffSource, "existing");
+  assert.equal(await readFile(`${s.file.replace(/HANDOFF\.md$/, "")}HANDOFF.task.md`, "utf8").then((t) => parseTaskRequirements(t).includes("task")), true);
 }));
 
 await checkAsync("peak prompt queued past the 10s timer switches after the step ends and keeps model HANDOFF.md", () => withPeak(async (s) => {
@@ -863,9 +959,9 @@ await checkAsync("overlapping work refreshes the summary once without interrupti
       s.signal("generating");
       s.emit("session.step.ended");
       await release;
-      return { text: "# Stale" };
+      return { text: goodSummary("first stale goal") };
     }
-    return { text: "# Updated" };
+    return { text: goodSummary("second updated goal") };
   };
   s.emit();
   await started;
@@ -889,7 +985,9 @@ await checkAsync("overlapping work refreshes the summary once without interrupti
   s.emit();
   await done;
   assert.equal(generated, 2);
-  assert.equal(await readFile(s.file, "utf8"), "# Updated\n");
+  const refreshed = await readFile(s.file, "utf8");
+  assert.ok(refreshed.includes("second updated goal"));
+  assert.ok(!refreshed.includes("first stale goal"));
   assert.deepEqual(s.calls, ["interrupt", "接棒：fixture", "prompt"]);
 }));
 
@@ -954,13 +1052,15 @@ await checkAsync("late completed work refreshes a 180K handoff even after usage 
       s.emit();
       s.emit();
     }
-    return { text: first ? "# Stale" : "# Latest" };
+    return { text: first ? goodSummary("stale goal") : goodSummary("latest goal") };
   };
   const done = s.wait("done");
   s.emit();
   await done;
   assert.deepEqual(s.calls, ["interrupt", "generate", "generate", "接棒：fixture", "prompt"]);
-  assert.equal(await readFile(s.file, "utf8"), "# Latest\n");
+  const latest = await readFile(s.file, "utf8");
+  assert.ok(latest.includes("latest goal"));
+  assert.ok(latest.includes("> second request"));
 }));
 
 await checkAsync("token-triggered handoff skips model summary and switches immediately", () => withHandoff(async (s) => {
@@ -988,6 +1088,80 @@ await checkAsync("turns fallback keeps an existing non-empty HANDOFF.md", () => 
   assert.equal(s.marker().status, "snapshot");
   assert.equal(s.marker().handoffSource, "existing");
   assert.deepEqual(s.calls, []);
+}));
+
+await checkAsync("model summary missing a substantive goal falls back and keeps user requirements", () => withHandoff(async (s, session) => {
+  session.generate = () => ({
+    text: [
+      "## 任务目标与验收口径", "", "具体要求与验收口径待核对。", "",
+      "## 已完成改动", "", "- a", "",
+      "## 已验证状态", "", "- b", "",
+      "## 下一步立刻执行", "", "- c", "",
+      "## 关键约束与已排雷事项", "", "- d",
+    ].join("\n"),
+  });
+  const done = s.wait("done");
+  s.emit();
+  await done;
+  const text = await readFile(s.file, "utf8");
+  assert.match(text, /本地恢复记录/);
+  assert.ok(text.includes("> task"));
+  assert.ok(!text.includes("具体要求与验收口径待核对"));
+  assert.equal(s.marker().handoffSource, "fallback");
+}));
+
+await checkAsync("a continuation without new user text inherits HANDOFF.task.md in fallback", () => withHandoff(async (s) => {
+  const taskPath = s.file.replace(/HANDOFF\.md$/, "HANDOFF.task.md");
+  await writeFile(taskPath, mergeTaskRequirements("", [
+    "原始要求：6083.sav 核电不间断运行",
+    "硬约束：兼容不同 CSV",
+  ]).text);
+  s.messages.splice(0, s.messages.length,
+    question(HANDOFF_PROMPT),
+    ...replies(15),
+    { ...reply, id: "step", model: s.model, tokens: { total: 200_000 } });
+  const done = s.wait("done");
+  s.emit();
+  await done;
+  const text = await readFile(s.file, "utf8");
+  assert.match(text, /本地恢复记录/);
+  assert.ok(text.includes("原始要求：6083.sav 核电不间断运行"));
+  assert.ok(text.includes("硬约束：兼容不同 CSV"));
+  assert.ok(!parseTaskRequirements(await readFile(taskPath, "utf8")).some((item) => item === HANDOFF_PROMPT));
+}));
+
+await checkAsync("HANDOFF.task.md keeps old requirements and appends new user corrections", () => withHandoff(async (s) => {
+  const taskPath = s.file.replace(/HANDOFF\.md$/, "HANDOFF.task.md");
+  await writeFile(taskPath, mergeTaskRequirements("", ["旧要求 A"]).text);
+  s.messages.splice(0, s.messages.length,
+    question("新要求 B"),
+    ...replies(15),
+    { ...reply, id: "step", model: s.model, tokens: { total: 200_000 } });
+  const done = s.wait("done");
+  s.emit();
+  await done;
+  assert.deepEqual(parseTaskRequirements(await readFile(taskPath, "utf8")), ["旧要求 A", "新要求 B"]);
+  const text = await readFile(s.file, "utf8");
+  assert.ok(text.includes("旧要求 A") && text.includes("新要求 B"));
+}));
+
+await checkAsync("inherited requirements do not preserve an old task HANDOFF.md", () => withHandoff(async (s) => {
+  const taskPath = s.file.replace(/HANDOFF\.md$/, "HANDOFF.task.md");
+  await writeFile(taskPath, mergeTaskRequirements("", ["旧要求：6083.sav 核电不间断运行"]).text);
+  await writeFile(s.file, "# HANDOFF\n\n## 任务目标与验收口径\n\n> 旧要求：6083.sav 核电不间断运行\n");
+  await utimes(s.file, new Date(0), new Date(0));
+  s.messages.splice(0, s.messages.length,
+    question("新任务：只修复插件"),
+    ...replies(15),
+    { ...reply, id: "step", model: s.model, tokens: { total: 200_000 } });
+  const done = s.wait("done");
+  s.emit();
+  await done;
+  const text = await readFile(s.file, "utf8");
+  assert.match(text, /本地恢复记录/);
+  assert.ok(text.includes("新任务：只修复插件"));
+  assert.ok(text.includes("旧要求：6083.sav 核电不间断运行"));
+  assert.equal(s.marker().handoffSource, "fallback");
 }));
 
 await checkAsync("withTimeout rejects after the deadline", async () => {
