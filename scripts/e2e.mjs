@@ -109,6 +109,25 @@ async function pendingNotices(sid) {
 function messageMetadata(message) {
   return message?.metadata || message?.payload?.metadata || {};
 }
+function lastUserClock(messages) {
+  const plugin = new Set(["pirten-handoff", "pirten-handoff-trigger", "pirten-handoff-warmup"]);
+  const isPluginText = (text) => {
+    const raw = typeof text === "string" ? text.trim() : "";
+    return !raw || raw === HANDOFF_PROMPT || raw.startsWith("[pirten-handoff]");
+  };
+  const user = (messages || [])
+    .filter((m) => m.type === "user" && !plugin.has(messageMetadata(m).source) && !isPluginText(m.text))
+    .at(-1);
+  const created = user?.time?.created;
+  if (!Number.isFinite(created)) return undefined;
+  const date = new Date(created);
+  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+}
+function isHandedOffTitle(title, task, clock) {
+  const escaped = task.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const time = clock ? `\\[${clock}\\] ` : "\\[\\d{2}:\\d{2}\\] ";
+  return new RegExp(`^\\[已交接\\] ${time}\\[助手 \\d+\\/100 · 提问 \\d+\\/2 · [^\\]]+\\] ${escaped}$`).test(title || "");
+}
 
 async function runTriggerMode() {
   const initialSessions = await listSessions();
@@ -166,7 +185,10 @@ async function runTriggerMode() {
     const mine = completed.filter((l) => l.context?.sessionID === sid);
     assert(mine.some((l) => l.message === "handoff_triggered" && l.context.reason === "assistants" && l.context.assistants === 79), "79 replies trigger handoff without context pressure");
     assert(mine.filter((l) => l.message === "handoff_written").length === 2, "the handoff refreshes the earlier snapshot");
-    assert((await sessionInfo(sid)).title === "[已交接] case low", "old session marked after reply 79");
+    const lowCtx = (await api(`/api/session/${sid}/context`)).data || [];
+    const lowClock = lastUserClock(lowCtx);
+    const lowTitle = (await sessionInfo(sid)).title;
+    assert(lowClock && isHandedOffTitle(lowTitle, "case low", lowClock), "old session marked with user message time and metrics after reply 79", lowTitle);
     const next = (await listSessions()).filter((s) => s.title.endsWith("接棒：case low"));
     assert(next.length === 1, "exactly one continuation after reply 79");
     const history = await waitIdle(next[0].id, 5000, 1);
@@ -192,7 +214,7 @@ async function runTriggerMode() {
     assert(mine.some((l) => l.message === "handoff_complete" && l.context.handoffSource === "fallback"), "200K recovery completes immediately");
     assert(mine.some((l) => l.message === "handoff_session_created"), "200K recovery creates the handoff session");
     assert(!mine.some((l) => l.message === "handoff_trigger_queued" || l.message === "handoff_warmup_queued"), "200K direct switch sends no automatic prompts", mine.map((l) => l.message));
-    assert((await sessionInfo(sid)).title === "[已交接] budget", "200K old session is marked handed off");
+    assert(isHandedOffTitle((await sessionInfo(sid)).title, "budget"), "200K old session is marked handed off with time and metrics");
     assert(!(await pendingNotices(sid)).length, "automatic trigger does not create a legacy notice");
   }
 
@@ -215,7 +237,7 @@ async function runTriggerMode() {
     assert(triggered && triggered.context.limit === 250000 && triggered.context.limitSource === "pirten-default", "limit=250000 source=pirten-default", triggered);
     assert(!!complete && complete.context.handoffWritten === true && complete.context.handoffSource === "fallback", "reply without a new HANDOFF.md writes local recovery", complete);
     const info = await sessionInfo(sid);
-    assert(info.title === "[已交接] case pirten nolimit", "old session marked [已交接]", info.title);
+    assert(isHandedOffTitle(info.title, "case pirten nolimit"), "old session marked [已交接] with time and metrics", info.title);
     const handoff = fs.existsSync(handoffPath) ? fs.readFileSync(handoffPath, "utf8") : "";
     assert(handoff.includes("## 任务目标与验收口径") && handoff.includes("本地恢复记录"), "HANDOFF.md written with local recovery content");
     const newId = complete?.context?.newSessionID;
@@ -226,6 +248,8 @@ async function runTriggerMode() {
     const userMsg = newCtx.find((m) => m.type === "user");
     assert(userMsg?.text === HANDOFF_PROMPT || userMsg?.payload?.text === HANDOFF_PROMPT, "new session got fixed HANDOFF prompt", userMsg);
     const oldCtx = (await api(`/api/session/${sid}/context`)).data || [];
+    const peakClock = lastUserClock(oldCtx);
+    assert(peakClock && isHandedOffTitle(info.title, "case pirten nolimit", peakClock), "handed-off title uses the real user message time, not the plugin prompt", info.title);
     assert(oldCtx.filter((m) => m.type === "user" && messageMetadata(m).source === "pirten-handoff-trigger").length === 1, "peak trigger sent once and not counted as a user question");
     assert(oldCtx.filter((m) => m.type === "user" && messageMetadata(m).source === "pirten-handoff-warmup").length === 0, "no automatic warmups after the peak instruction");
     assert(oldCtx.filter((m) => m.type === "assistant").length === 2, "switches after the model replies to the peak instruction");
@@ -245,7 +269,7 @@ async function runTriggerMode() {
     assert(logs.some((l) => l.message === "handoff_complete" && l.context.handoffSource === "fallback"), "failed peak reply falls back to handoff after the timeout", logs.map((l) => l.message));
     assert(logs.some((l) => l.message === "handoff_session_created"), "failed peak reply still creates the handoff session");
     assert(!logs.some((l) => l.message === "handoff_warmup_queued"), "failure sends no warmup prompts");
-    assert((await sessionInfo(sid)).title === "[已交接] peak failure", "failed peak session is marked handed off");
+    assert(isHandedOffTitle((await sessionInfo(sid)).title, "peak failure"), "failed peak session is marked handed off with time and metrics");
     assert(fs.readFileSync(handoffPath, "utf8").includes("本地恢复记录"), "failed peak handoff writes local recovery");
   }
 
@@ -297,7 +321,7 @@ async function runTriggerMode() {
     const retry = (await waitForLog(mark, (l) => l.message === "handoff_complete" && l.context?.sessionID === sid, 15000))
       .filter((l) => l.context?.sessionID === sid);
     assert(retry.some((l) => l.message === "handoff_written" && l.context.source === "fallback"), "checkpoint retries after write failure");
-    assert((await sessionInfo(sid)).title === "[已交接] case blocked", "failed write retry completes the handoff");
+    assert(isHandedOffTitle((await sessionInfo(sid)).title, "case blocked"), "failed write retry completes the handoff with time and metrics");
     assert((await listSessions()).some((s) => s.title.endsWith("接棒：case blocked")), "retry creates the continuation session");
   }
 
@@ -316,7 +340,7 @@ async function runTriggerMode() {
     await followUp(sid, "low usage retry");
     const logs = await waitForLog(mark, (l) => l.message === "handoff_complete" && l.context?.sessionID === sid);
     assert(logs.filter((l) => l.message === "old_session_interrupted" && l.context?.sessionID === sid).length === 2, "one interrupt per distinct attempt");
-    assert((await sessionInfo(sid)).title === "[已交接] qualified", "pending switch survives a low-usage reply");
+    assert(isHandedOffTitle((await sessionInfo(sid)).title, "qualified"), "pending switch survives a low-usage reply and marks with time and metrics");
     assert((await listSessions()).filter((s) => s.title.endsWith("接棒：qualified")).length === 1, "exactly one continuation after retry");
   }
 
@@ -391,7 +415,7 @@ async function runDefaultMode() {
 
 async function runRestartMode() {
   const sessions = await listSessions();
-  const original = sessions.filter((s) => s.title === "[已交接] case low");
+  const original = sessions.filter((s) => isHandedOffTitle(s.title, "case low"));
   const continuations = sessions.filter((s) => s.title.endsWith("接棒：case low"));
   assert(original.length === 1 && continuations.length === 1, "restart restored the original pair");
   const sid = original[0].id;
@@ -399,18 +423,18 @@ async function runRestartMode() {
   const history = await followUp(sid, "verify terminal state");
   assert(lastReply(history) === "MOCK-OK rules=1", "restarted server processed a new reply on the original");
   assert(!pluginLogsSince(mark).some((l) => l.context?.sessionID === sid && l.message === "handoff_triggered"), "terminal marker prevents re-trigger after restart");
-  assert((await sessionInfo(sid)).title === "[已交接] case low", "terminal title survives restart");
+  assert(isHandedOffTitle((await sessionInfo(sid)).title, "case low"), "terminal title with time and metrics survives restart");
   const after = (await listSessions()).filter((s) => s.title.endsWith("接棒：case low"));
   assert(after.length === 1 && after[0].id === continuations[0].id, "restart keeps the same single continuation");
 
-  const failedPeak = sessions.filter((s) => s.title === "[已交接] peak failure");
+  const failedPeak = sessions.filter((s) => isHandedOffTitle(s.title, "peak failure"));
   const failedContinuations = sessions.filter((s) => s.title.endsWith("接棒：peak failure"));
   assert(failedPeak.length === 1 && failedContinuations.length === 1, "restart retains the failed-peak handoff pair");
   const failedSid = failedPeak[0].id;
   const failedHistory = await followUp(failedSid, "verify terminal handoff");
   assert(lastReply(failedHistory) === "MOCK-OK rules=1", "restarted server processed a new reply on the failed-peak original");
   assert(!pluginLogsSince(mark).some((l) => l.context?.sessionID === failedSid && l.message === "handoff_triggered"), "terminal marker prevents re-triggering the failed-peak original");
-  assert((await sessionInfo(failedSid)).title === "[已交接] peak failure", "failed-peak title survives restart");
+  assert(isHandedOffTitle((await sessionInfo(failedSid)).title, "peak failure"), "failed-peak title with time and metrics survives restart");
   const failedAfter = (await listSessions()).filter((s) => s.title.endsWith("接棒：peak failure"));
   assert(failedAfter.length === 1 && failedAfter[0].id === failedContinuations[0].id, "restart keeps the same failed-peak continuation");
 }

@@ -226,6 +226,28 @@ function progressTitle(title, { assistants, questions }, tokens, status) {
   return `[${status ? `${status} · ` : ""}助手 ${assistants}/${ASSISTANT_LIMIT} · 提问 ${questions}/${MIN_QUESTIONS} · ${usage}] ${taskTitle(title)}`;
 }
 
+function isPluginUserText(text) {
+  const raw = typeof text === "string" ? text.trim() : "";
+  return !raw || raw === HANDOFF_PROMPT || raw === PEAK_PROMPT || raw.startsWith(`[${SERVICE}]`);
+}
+
+function lastUserClock(messages) {
+  for (let i = (Array.isArray(messages) ? messages.length : 0) - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message?.type !== "user" || PLUGIN_SOURCES.has(message.metadata?.source) || isPluginUserText(message.text)) continue;
+    const created = message.time?.created;
+    if (!Number.isFinite(created) || created <= 0) return undefined;
+    const date = new Date(created);
+    return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  }
+  return undefined;
+}
+
+function handedOffTitle(baseTitle, counts, tokens, clock) {
+  const time = clock ? `[${clock}] ` : "";
+  return `[已交接] ${time}${progressTitle(baseTitle, counts, tokens)}`.slice(0, 120);
+}
+
 /**
  * OpenCode 2.6.7 fills every model without an explicit limit with
  * Model.Info.default = { context: 200000, output: 32000 } (no input), but catalog models
@@ -985,7 +1007,7 @@ export function createPlugin(ctx) {
         if (source === "fallback") bodyParts.push("使用本地恢复记录，需核对进度");
         if (totalTokens) bodyParts.push(`上下文 ${Math.round(ratio * 100)}%`);
         try {
-          await context.session.update({ sessionID, title: `[已交接] ${baseTitle}`.slice(0, 120) });
+          await context.session.update({ sessionID, title: handedOffTitle(baseTitle, counts, totalTokens, lastUserClock(messages)) });
           log("INFO", "old_session_marked", { sessionID });
         } catch (error) {
           log("WARN", "old_session_mark_failed", { sessionID, error: safeError(error) });
@@ -1269,6 +1291,8 @@ export const __test = {
   extractUserRequirements,
   mergeTaskRequirements,
   parseTaskRequirements,
+  lastUserClock,
+  handedOffTitle,
   isAutoRecoveryHandoff,
   shouldKeepExistingHandoff,
   isValidModelSummary,

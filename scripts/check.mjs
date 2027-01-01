@@ -23,6 +23,8 @@ const {
   extractUserRequirements,
   mergeTaskRequirements,
   parseTaskRequirements,
+  lastUserClock,
+  handedOffTitle,
   isAutoRecoveryHandoff,
   shouldKeepExistingHandoff,
   isValidModelSummary,
@@ -253,6 +255,42 @@ const goodSummary = (goal = "fixture task goal") => [
   "## 关键约束与已排雷事项", "", "- keep requirements",
 ].join("\n");
 const replies = (n) => Array(n).fill(reply);
+
+check("handedOffTitle keeps final progress metrics and user message time before the task title", () => {
+  assert.equal(
+    handedOffTitle("接棒：0R-tail 既有模板空尾合法续接", { assistants: 13, questions: 2 }, 156000, "09:05"),
+    "[已交接] [09:05] [助手 13/100 · 提问 2/2 · 156K] 接棒：0R-tail 既有模板空尾合法续接",
+  );
+  assert.equal(
+    handedOffTitle("fixture", { assistants: 13, questions: 2 }, 156000),
+    "[已交接] [助手 13/100 · 提问 2/2 · 156K] fixture",
+  );
+});
+
+check("lastUserClock uses the last real user message and pads local HH:MM", () => {
+  const local = (h, m) => {
+    const d = new Date(2026, 0, 1, h, m);
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  };
+  const at = (h, m) => new Date(2026, 0, 1, h, m).getTime();
+  assert.equal(lastUserClock([
+    { type: "user", text: "first", time: { created: at(8, 3) } },
+    { type: "user", text: "last", time: { created: at(9, 5) } },
+    { type: "assistant", content: [] },
+    { type: "user", text: "plugin", metadata: { source: "pirten-handoff-trigger" }, time: { created: at(10, 0) } },
+  ]), local(9, 5));
+  assert.equal(lastUserClock([
+    { type: "user", text: "last", time: { created: at(9, 5) } },
+    { type: "user", text: HANDOFF_PROMPT, time: { created: at(10, 0) } },
+    { type: "user", text: "[pirten-handoff] 已到达上下文峰值，立即 handoff，开启新会话。", time: { created: at(10, 1) } },
+    { type: "user", text: "[pirten-handoff] 旧版通知", time: { created: at(10, 2) } },
+    { type: "user", text: "  ", time: { created: at(10, 3) } },
+  ]), local(9, 5));
+  assert.equal(lastUserClock([{ type: "user", text: "no time" }]), undefined);
+  assert.equal(lastUserClock([{ type: "user", text: "bad time", time: { created: 0 } }]), undefined);
+  assert.equal(lastUserClock([{ type: "user", text: HANDOFF_PROMPT, time: { created: at(10, 0) } }]), undefined);
+  assert.equal(lastUserClock([]), undefined);
+});
 
 check("the 79th successful assistant reply triggers handoff independently of tool count and usage", () => {
   const tool = { type: "tool", state: { status: "completed" } };
@@ -524,7 +562,7 @@ async function checkSnapshotUpgrade(trigger) {
     const tokenTrigger = trigger === "tokens";
     if (tokenTrigger) assert.ok(titles.includes(`[交接中 · ${expected}] fixture`), "show the triggering count before switching");
     else assert.equal(titleAtSummary, `[交接中 · ${expected}] fixture`, "show the triggering count before waiting for the summary");
-    assert.equal(titles.at(-1), "[已交接] fixture");
+    assert.match(titles.at(-1), /^\[已交接\] (?:\[\d{2}:\d{2}\] )?\[助手 \d+\/100 · 提问 \d+\/2 · [^\]]+\] fixture$/);
     assert.deepEqual(summaries, tokenTrigger ? [0] : [0, 1], "save a snapshot first, then refresh it once after interrupting unless already at the token limit");
     assert.deepEqual(interruptions, [{ sessionID, resume: false }]);
     assert.deepEqual(prompts, [{ sessionID: "next", text: HANDOFF_PROMPT }]);
@@ -657,7 +695,7 @@ await checkAsync("unresolved prompt admission still switches on the 10s timeout 
   const done = s.wait("done");
   await s.tick(10_000);
   await done;
-  assert.equal(s.title, "[已交接] fixture");
+  assert.match(s.title, /^\[已交接\] (?:\[\d{2}:\d{2}\] )?\[助手 \d+\/100 · 提问 \d+\/2 · [^\]]+\] fixture$/);
   assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
   assert.equal(s.marker().handoffSource, "fallback");
   assert.match(await readFile(s.file, "utf8"), /本地恢复记录/);
@@ -671,7 +709,7 @@ await checkAsync("a pending peak cannot block the 79th reply", () => withPeak(as
   s.messages.push({ ...reply, model: s.model });
   s.emit();
   await done;
-  assert.equal(s.title, "[已交接] fixture");
+  assert.match(s.title, /^\[已交接\] (?:\[\d{2}:\d{2}\] )?\[助手 \d+\/100 · 提问 \d+\/2 · [^\]]+\] fixture$/);
   assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
   assert.match(await readFile(s.file, "utf8"), /本地恢复记录/);
 }, undefined, 78));
@@ -683,7 +721,7 @@ await checkAsync("stalled peak switches at 10s with fallback and ignores late wo
   const done = s.wait("done");
   await s.tick(1);
   await done;
-  assert.equal(s.title, "[已交接] fixture");
+  assert.match(s.title, /^\[已交接\] (?:\[\d{2}:\d{2}\] )?\[助手 \d+\/100 · 提问 \d+\/2 · [^\]]+\] fixture$/);
   assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
   assert.match(await readFile(s.file, "utf8"), /本地恢复记录/);
   s.messages.push(s.trigger, { ...reply, model: s.model });
@@ -700,7 +738,7 @@ await checkAsync("delivered peak with no reply switches at 10s without queuing w
   const done = s.wait("done");
   await s.tick(10_000);
   await done;
-  assert.equal(s.title, "[已交接] fixture");
+  assert.match(s.title, /^\[已交接\] (?:\[\d{2}:\d{2}\] )?\[助手 \d+\/100 · 提问 \d+\/2 · [^\]]+\] fixture$/);
   assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
 }, undefined, 12));
 
@@ -709,7 +747,7 @@ await checkAsync("10s check recovers a plugin peak reply and switches", () => wi
   const done = s.wait("done");
   await s.tick(10_000);
   await done;
-  assert.equal(s.title, "[已交接] fixture");
+  assert.match(s.title, /^\[已交接\] (?:\[\d{2}:\d{2}\] )?\[助手 \d+\/100 · 提问 \d+\/2 · [^\]]+\] fixture$/);
   assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
 }));
 
@@ -723,7 +761,7 @@ await checkAsync("slow peak response is not interrupted or flagged as stalled", 
   const done = s.wait("done");
   s.emit();
   await done;
-  assert.equal(s.title, "[已交接] fixture");
+  assert.match(s.title, /^\[已交接\] (?:\[\d{2}:\d{2}\] )?\[助手 \d+\/100 · 提问 \d+\/2 · [^\]]+\] fixture$/);
   assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
 }));
 
@@ -775,7 +813,7 @@ await checkAsync("peak prompt queued past the 10s timer switches after the step 
   const done = s.wait("done");
   s.emit("session.step.ended");
   await done;
-  assert.equal(s.title, "[已交接] fixture");
+  assert.match(s.title, /^\[已交接\] (?:\[\d{2}:\d{2}\] )?\[助手 \d+\/100 · 提问 \d+\/2 · [^\]]+\] fixture$/);
   assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
   assert.equal(s.marker().handoffSource, "existing");
   assert.equal(await readFile(s.file, "utf8"), "# Model handoff\n");
@@ -798,7 +836,7 @@ await checkAsync("late-delivered peak with no reply still switches after a full 
   assert.deepEqual(s.calls, ["prompt"], "do not switch before the fresh window elapses");
   await s.tick(1);
   await done;
-  assert.equal(s.title, "[已交接] fixture");
+  assert.match(s.title, /^\[已交接\] (?:\[\d{2}:\d{2}\] )?\[助手 \d+\/100 · 提问 \d+\/2 · [^\]]+\] fixture$/);
   assert.equal(s.marker().handoffSource, "fallback");
   assert.match(await readFile(s.file, "utf8"), /本地恢复记录/);
 }));
@@ -831,7 +869,7 @@ await checkAsync("completed peak reply switches even when busy time is stale", (
   const done = s.wait("done");
   s.emit("session.idle");
   await done;
-  assert.equal(s.title, "[已交接] fixture");
+  assert.match(s.title, /^\[已交接\] (?:\[\d{2}:\d{2}\] )?\[助手 \d+\/100 · 提问 \d+\/2 · [^\]]+\] fixture$/);
   assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
 }));
 
@@ -847,7 +885,7 @@ await checkAsync("expired peak waits for an active tool, then switches without r
   const done = s.wait("done");
   s.emit("session.tool.success");
   await done;
-  assert.equal(s.title, "[已交接] fixture");
+  assert.match(s.title, /^\[已交接\] (?:\[\d{2}:\d{2}\] )?\[助手 \d+\/100 · 提问 \d+\/2 · [^\]]+\] fixture$/);
   assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
 }));
 
@@ -857,7 +895,7 @@ await checkAsync("context rejection during peak priming switches with fallback",
   const done = s.wait("done");
   s.emit("session.execution.failed", { error });
   await done;
-  assert.equal(s.title, "[已交接] fixture");
+  assert.match(s.title, /^\[已交接\] (?:\[\d{2}:\d{2}\] )?\[助手 \d+\/100 · 提问 \d+\/2 · [^\]]+\] fixture$/);
   assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
   assert.match(await readFile(s.file, "utf8"), /本地恢复记录/);
 }));
@@ -901,7 +939,7 @@ await checkAsync("manual stop during peak delivery blocks stale events and the t
   const done = s.wait("done");
   s.emit();
   await done;
-  assert.equal(s.title, "[已交接] fixture");
+  assert.match(s.title, /^\[已交接\] (?:\[\d{2}:\d{2}\] )?\[助手 \d+\/100 · 提问 \d+\/2 · [^\]]+\] fixture$/);
   assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
 }, async (s) => {
   s.emit("session.execution.interrupted", { reason: "user" });
@@ -943,7 +981,7 @@ for (const failure of ["create", "write", "prompt"]) {
     s.emit();
     await s.send("继续");
     await new Promise(setImmediate);
-    assert.equal(s.title, "[已交接] fixture");
+    assert.match(s.title, /^\[已交接\] (?:\[\d{2}:\d{2}\] )?\[助手 \d+\/100 · 提问 \d+\/2 · [^\]]+\] fixture$/);
     assert.deepEqual(s.calls.slice(attempted.length), ["interrupt", "generate", "接棒：fixture", "prompt"]);
   }));
 }
@@ -1187,7 +1225,7 @@ await checkAsync("hung summary generation falls back after timeout", () => withH
     assert.deepEqual(s.calls, ["interrupt"]);
     mock.timers.tick(30_000);
     await done;
-    assert.equal(s.title, "[已交接] fixture");
+    assert.match(s.title, /^\[已交接\] (?:\[\d{2}:\d{2}\] )?\[助手 \d+\/100 · 提问 \d+\/2 · [^\]]+\] fixture$/);
     assert.deepEqual(s.calls, ["interrupt", "接棒：fixture", "prompt"]);
     assert.match(await readFile(s.file, "utf8"), /本地恢复记录/);
   } finally {
@@ -1239,7 +1277,7 @@ await checkAsync("deferred peak switch keeps model HANDOFF.md and preserved mark
   const done = s.wait("done");
   s.emit();
   await done;
-  assert.equal(s.title, "[已交接] fixture");
+  assert.match(s.title, /^\[已交接\] (?:\[\d{2}:\d{2}\] )?\[助手 \d+\/100 · 提问 \d+\/2 · [^\]]+\] fixture$/);
   assert.deepEqual(s.calls, ["prompt", "interrupt", "接棒：fixture", "prompt"]);
   assert.equal(await readFile(s.file, "utf8"), "# Model handoff\n");
   assert.equal(s.marker().handoffSource, "existing");
@@ -1271,7 +1309,7 @@ await checkAsync("200K deferred handoff re-enters after the active tool finishes
   const done = s.wait("done");
   s.emit();
   await done;
-  assert.equal(s.title, "[已交接] fixture");
+  assert.match(s.title, /^\[已交接\] (?:\[\d{2}:\d{2}\] )?\[助手 \d+\/100 · 提问 \d+\/2 · [^\]]+\] fixture$/);
   assert.deepEqual(s.calls, ["interrupt", "接棒：fixture", "prompt"]);
   assert.equal(s.marker().handoffSource, "fallback");
   assert.match(await readFile(s.file, "utf8"), /本地恢复记录/);
@@ -1282,7 +1320,7 @@ await checkAsync("stale started marker is re-entered after restart", () => withH
   const done = s.wait("done");
   s.emit();
   await done;
-  assert.equal(s.title, "[已交接] fixture");
+  assert.match(s.title, /^\[已交接\] (?:\[\d{2}:\d{2}\] )?\[助手 \d+\/100 · 提问 \d+\/2 · [^\]]+\] fixture$/);
   assert.deepEqual(s.calls, ["interrupt", "generate", "接棒：fixture", "prompt"]);
   assert.equal(s.marker().status, "done");
 }));
@@ -1292,7 +1330,7 @@ await checkAsync("successive handoffs keep a single continuation prefix", () => 
   const done = s.wait("done");
   s.emit();
   await done;
-  assert.equal(s.title, "[已交接] 接棒：fixture");
+  assert.match(s.title, /^\[已交接\] (?:\[\d{2}:\d{2}\] )?\[助手 \d+\/100 · 提问 \d+\/2 · [^\]]+\] 接棒：fixture$/);
   assert.deepEqual(s.calls, ["interrupt", "generate", "接棒：fixture", "prompt"]);
 }));
 
